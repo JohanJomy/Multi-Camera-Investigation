@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cameras &amp; Videos — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="vendor/leaflet.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="navbar" id="navbar"></header>
+
+  <main class="container">
+    <div id="noCaseMsg" class="msg-error" hidden>
+      No case selected. <a href="case_new.html">Go to Cases</a> to select or create a case.
+    </div>
+
+    <div id="pageContent">
+      <div class="card">
+        <h1 id="caseHeading">Case Cameras &amp; Videos</h1>
+        <p id="caseMeta" class="muted"></p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Add Camera</h2>
+          <div id="camFormError" class="msg-error" hidden></div>
+          <form id="addCameraForm">
+            <div class="form-row">
+              <label for="camName">Camera Name</label>
+              <input id="camName" type="text" required placeholder="e.g. Main Gate North">
+            </div>
+            <div class="grid-2">
+              <div class="form-row">
+                <label for="camLat">Latitude</label>
+                <input id="camLat" type="number" step="any" required placeholder="Click map or enter">
+              </div>
+              <div class="form-row">
+                <label for="camLon">Longitude</label>
+                <input id="camLon" type="number" step="any" required placeholder="Click map or enter">
+              </div>
+            </div>
+            <div class="form-row">
+              <div id="pickMap" class="map-box">Click map to pick camera coordinates</div>
+            </div>
+            <button type="submit" id="addCamBtn">Add Camera</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Case Cameras Map</h2>
+          <div id="allCamerasMap" class="map-box">Camera locations will appear here</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+          <h2 style="margin:0;">Route Status</h2>
+          <button type="button" class="secondary" id="recomputeRoutesBtn">Recompute Routes</button>
+        </div>
+        <p id="routeStatusText" class="muted" style="margin-top:8px;">Loading route status...</p>
+        <div id="approxRoutesWrap" hidden>
+          <h3>Approximate Pairs (fallback_haversine)</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>From</th>
+                <th>To</th>
+                <th>Profile</th>
+                <th>Distance (m)</th>
+                <th>Duration (s)</th>
+                <th>Flag</th>
+              </tr>
+            </thead>
+            <tbody id="approxRoutesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Registered Cameras &amp; Videos</h2>
+        <div id="camerasError" class="msg-error" hidden></div>
+        <div id="camerasList" class="muted">Loading cameras...</div>
+      </div>
+    </div>
+  </main>
+
+  <div id="browseModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+        <h2 style="margin:0;">Select Local Video File</h2>
+        <button type="button" class="secondary" id="browseCloseBtn">Close</button>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; margin-top:10px;">
+        <button type="button" class="secondary" id="browseUpBtn">Up</button>
+        <input type="text" id="browseCurrentPath" readonly>
+      </div>
+      <div id="browseErr" class="msg-error" hidden style="margin-top:10px;"></div>
+      <div id="browseList" class="browse-list"></div>
+    </div>
+  </div>
+
+  <script src="vendor/leaflet.js"></script>
+  <script src="common.js"></script>
+  <script>
+    const caseId = getQueryParam("case");
+    renderNav("cameras", caseId);
+    requireAuth();
+
+    const noCaseMsg = document.getElementById("noCaseMsg");
+    const pageContent = document.getElementById("pageContent");
+    const caseHeading = document.getElementById("caseHeading");
+    const caseMeta = document.getElementById("caseMeta");
+    const camFormError = document.getElementById("camFormError");
+    const camerasError = document.getElementById("camerasError");
+    const camerasList = document.getElementById("camerasList");
+    const routeStatusText = document.getElementById("routeStatusText");
+    const approxRoutesWrap = document.getElementById("approxRoutesWrap");
+    const approxRoutesBody = document.getElementById("approxRoutesBody");
+    const recomputeRoutesBtn = document.getElementById("recomputeRoutesBtn");
+
+    let videoFiles = [];
+    let browseTargetInput = null;
+    let browseParentPath = null;
+    let pickMap = null;
+    let pickMarker = null;
+    let allMap = null;
+    let allMarkersLayer = null;
+    const activePolls = new Map();
+
+    function initMaps() {
+      if (!window.L) {
+        document.getElementById("pickMap").textContent =
+          "Leaflet assets not found in frontend/vendor/. Enter lat/lon manually or add Leaflet files.";
+        document.getElementById("allCamerasMap").textContent =
+          "Leaflet assets not found in frontend/vendor/.";
+        return;
+      }
+
+      const defaultCenter = [9.4426, 76.5366];
+      pickMap = L.map("pickMap").setView(defaultCenter, 15);
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap contributors",
+      }).addTo(pickMap);
+
+      pickMap.on("click", (e) => {
+        const { lat, lng } = e.latlng;
+        document.getElementById("camLat").value = lat.toFixed(6);
+        document.getElementById("camLon").value = lng.toFixed(6);
+        if (pickMarker) {
+          pickMarker.setLatLng([lat, lng]);
+        } else {
+          pickMarker = L.marker([lat, lng]).addTo(pickMap);
+        }
+      });
+
+      allMap = L.map("allCamerasMap").setView(defaultCenter, 15);
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap contributors",
+      }).addTo(allMap);
+      allMarkersLayer = L.layerGroup().addTo(allMap);
+    }
+
+    function renderAllCamerasMap(cameras) {
+      if (!window.L || !allMap || !allMarkersLayer) return;
+      allMarkersLayer.clearLayers();
+      if (!cameras || cameras.length === 0) return;
+
+      const bounds = [];
+      for (const cam of cameras) {
+        const icon = L.divIcon({
+          className: "",
+          html: `<div class="camera-pin">${escapeHtml(cam.label_no)}</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+        L.marker([cam.lat, cam.lon], { icon })
+          .bindPopup(`#${escapeHtml(cam.label_no)} ${escapeHtml(cam.name)}`)
+          .addTo(allMarkersLayer);
+        bounds.push([cam.lat, cam.lon]);
+      }
+      if (bounds.length === 1) {
+        allMap.setView(bounds[0], 16);
+      } else {
+        allMap.fitBounds(bounds, { padding: [24, 24] });
+      }
+    }
+
+    function toIstIsoString(datetimeLocalValue) {
+      if (!datetimeLocalValue) return "";
+      // datetime-local gives YYYY-MM-DDTHH:mm (or with :ss); APP_TZ is Asia/Kolkata (+05:30).
+      return datetimeLocalValue.length === 16
+        ? `${datetimeLocalValue}:00+05:30`
+        : `${datetimeLocalValue}+05:30`;
+    }
+
+    function renderVideoRow(v) {
+      const res = v.width && v.height ? `${v.width}x${v.height}` : "-";
+      const fps = v.fps ? Number(v.fps).toFixed(2) : "-";
+      const dur = v.duration_s ? `${Number(v.duration_s).toFixed(1)}s` : "-";
+      const badgeCls = `badge badge-${escapeHtml(v.status || "registered")}`;
+      const isProcessing = v.status === "running" || v.status === "queued";
+      const job = v.latest_job;
+      let jobHtml = "";
+      if (job) {
+        const pct = Math.round((job.progress || 0) * 100);
+        const showBar = job.stage !== "done" && job.stage !== "failed";
+        jobHtml = `
+          <div>${escapeHtml(job.stage)} (${pct}%)</div>
+          ${showBar ? `<div class="progress-wrap"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
+          ${job.message ? `<div>${escapeHtml(job.message)}</div>` : ""}
+        `;
+      }
+      return `
+        <tr data-video-id="${escapeHtml(v.id)}">
+          <td><code>${escapeHtml(v.file_path)}</code></td>
+          <td>${escapeHtml(formatTime(v.start_time))}</td>
+          <td>${escapeHtml(formatTime(v.end_time))}</td>
+          <td>${dur} | ${fps} fps | ${res}</td>
+          <td>
+            <span class="${badgeCls}" id="vstatus-${escapeHtml(v.id)}">${escapeHtml(v.status)}</span>
+            <div id="vjob-${escapeHtml(v.id)}" class="muted" style="margin-top:4px;">${jobHtml}</div>
+          </td>
+          <td>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="action-btn ${isProcessing ? "danger" : ""} process-btn" data-video-id="${escapeHtml(v.id)}" data-processing="${isProcessing ? "1" : "0"}">
+                ${isProcessing ? "Stop Processing" : "Process"}
+              </button>
+              <button type="button" class="action-btn danger delete-video-btn" data-video-id="${escapeHtml(v.id)}">
+                Delete
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }
+
+    function renderCameraCard(cam) {
+      const videos = cam.videos || [];
+      const videosHtml = videos.length
+        ? `
+          <table>
+            <thead>
+              <tr>
+                <th>File Path</th>
+                <th>Start (IST)</th>
+                <th>End (IST)</th>
+                <th>Metadata</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>${videos.map(renderVideoRow).join("")}</tbody>
+          </table>
+        `
+        : '<p class="muted">No videos added for this camera yet.</p>';
+
+      return `
+        <div class="card" data-camera-id="${escapeHtml(cam.id)}">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+            <h3 style="margin:0;">#${escapeHtml(cam.label_no)} — ${escapeHtml(cam.name)}</h3>
+            <button type="button" class="danger delete-camera-btn" data-camera-id="${escapeHtml(cam.id)}">Delete Camera</button>
+          </div>
+          <p class="muted">Coordinates: ${Number(cam.lat).toFixed(6)}, ${Number(cam.lon).toFixed(6)}</p>
+          ${videosHtml}
+          <form class="add-video-form" data-camera-id="${escapeHtml(cam.id)}" style="margin-top:12px; padding-top:12px; border-top:1px solid #e5e7eb;">
+            <div class="form-row">
+              <label>Video File Path</label>
+              <div style="display:flex; gap:8px;">
+                <input type="text" class="video-path" placeholder="/path/to/video.mp4">
+                <button type="button" class="secondary browse-btn" style="white-space:nowrap;">Browse...</button>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="form-row">
+                <label>Start Time (IST)</label>
+                <input type="datetime-local" class="video-start" step="1" required>
+              </div>
+              <div class="form-row" style="display:flex; align-items:flex-end;">
+                <button type="submit">Add Video</button>
+              </div>
+            </div>
+            <div class="msg-error video-err" hidden></div>
+          </form>
+        </div>
+      `;
+    }
+
+    async function pollJob(jobId, videoId) {
+      if (activePolls.has(videoId)) {
+        clearInterval(activePolls.get(videoId));
+      }
+      const statusEl = document.getElementById(`vstatus-${videoId}`);
+      const jobEl = document.getElementById(`vjob-${videoId}`);
+
+      const tick = async () => {
+        try {
+          const job = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+          const pct = Math.round((job.progress || 0) * 100);
+          if (jobEl) {
+            jobEl.innerHTML = `
+              <div>${escapeHtml(job.stage)} (${pct}%)</div>
+              <div class="progress-wrap"><div class="progress-fill" style="width:${pct}%"></div></div>
+              ${job.message ? `<div>${escapeHtml(job.message)}</div>` : ""}
+            `;
+          }
+          if (job.stage === "done" || job.stage === "failed") {
+            clearInterval(activePolls.get(videoId));
+            activePolls.delete(videoId);
+            if (statusEl) {
+              statusEl.textContent = job.stage;
+              statusEl.className = `badge badge-${job.stage}`;
+            }
+            await loadCameras();
+          }
+        } catch (err) {
+          clearInterval(activePolls.get(videoId));
+          activePolls.delete(videoId);
+          if (jobEl) jobEl.textContent = err.message;
+        }
+      };
+
+      await tick();
+      if (activePolls.has(videoId) || (statusEl && statusEl.textContent !== "done" && statusEl.textContent !== "failed")) {
+        const timer = setInterval(tick, 1500);
+        activePolls.set(videoId, timer);
+      }
+    }
+
+    function wireCameraEvents() {
+      for (const form of document.querySelectorAll(".add-video-form")) {
+        const pathEl = form.querySelector(".video-path");
+        const browseBtn = form.querySelector(".browse-btn");
+        const startEl = form.querySelector(".video-start");
+        const errEl = form.querySelector(".video-err");
+        const camId = form.dataset.cameraId;
+
+        browseBtn.addEventListener("click", () => {
+          openBrowseModal(pathEl);
+        });
+
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          errEl.hidden = true;
+          const filePath = pathEl.value.trim();
+          if (!filePath) {
+            errEl.textContent = "Select a video file or enter a file path.";
+            errEl.hidden = false;
+            return;
+          }
+          try {
+            await apiFetch(`/api/cameras/${encodeURIComponent(camId)}/videos`, {
+              method: "POST",
+              body: {
+                file_path: filePath,
+                start_time: toIstIsoString(startEl.value),
+              },
+            });
+            await loadCameras();
+          } catch (err) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+          }
+        });
+      }
+
+      for (const btn of document.querySelectorAll(".process-btn")) {
+        btn.addEventListener("click", async () => {
+          const videoId = btn.dataset.videoId;
+          const isProcessing = btn.dataset.processing === "1";
+
+          if (isProcessing) {
+            btn.disabled = true;
+            btn.textContent = "Stopping...";
+            try {
+              await apiFetch(`/api/videos/${encodeURIComponent(videoId)}/cancel`, {
+                method: "POST",
+              });
+            } catch (err) {
+              btn.disabled = false;
+              btn.textContent = "Stop Processing";
+              camerasError.textContent = err.message;
+              camerasError.hidden = false;
+            }
+            return;
+          }
+
+          btn.dataset.processing = "1";
+          btn.classList.add("danger");
+          btn.textContent = "Stop Processing";
+          try {
+            const res = await apiFetch(`/api/videos/${encodeURIComponent(videoId)}/ingest`, {
+              method: "POST",
+            });
+            const statusEl = document.getElementById(`vstatus-${videoId}`);
+            if (statusEl) {
+              statusEl.textContent = "running";
+              statusEl.className = "badge badge-running";
+            }
+            pollJob(res.job_id, videoId);
+          } catch (err) {
+            btn.dataset.processing = "0";
+            btn.classList.remove("danger");
+            btn.textContent = "Process";
+            camerasError.textContent = err.message;
+            camerasError.hidden = false;
+          }
+        });
+      }
+
+      for (const btn of document.querySelectorAll(".delete-video-btn")) {
+        btn.addEventListener("click", async () => {
+          const videoId = btn.dataset.videoId;
+          if (!confirm("Delete this video from the camera?")) return;
+          btn.disabled = true;
+          try {
+            await apiFetch(`/api/videos/${encodeURIComponent(videoId)}`, {
+              method: "DELETE",
+            });
+            await loadCameras();
+          } catch (err) {
+            btn.disabled = false;
+            camerasError.textContent = err.message;
+            camerasError.hidden = false;
+          }
+        });
+      }
+
+      for (const btn of document.querySelectorAll(".delete-camera-btn")) {
+        btn.addEventListener("click", async () => {
+          const camId = btn.dataset.cameraId;
+          if (!confirm("Delete this camera and its videos?")) return;
+          btn.disabled = true;
+          try {
+            await apiFetch(`/api/cameras/${encodeURIComponent(camId)}`, {
+              method: "DELETE",
+            });
+            await Promise.all([loadCameras(), loadRoutes()]);
+          } catch (err) {
+            btn.disabled = false;
+            camerasError.textContent = err.message;
+            camerasError.hidden = false;
+          }
+        });
+      }
+    }
+
+    async function loadCaseDetails() {
+      const c = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}`);
+      caseHeading.textContent = `Case ${c.case_number}: ${c.title}`;
+      caseMeta.textContent = `Investigator: ${c.investigator} | Status: ${c.status}`;
+    }
+
+    async function loadVideoFiles() {
+      try {
+        const data = await apiFetch("/api/videofiles");
+        videoFiles = Array.isArray(data) ? data : (data.files || []);
+      } catch {
+        videoFiles = [];
+      }
+    }
+
+    async function loadCameras() {
+      camerasError.hidden = true;
+      try {
+        const cameras = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/cameras`);
+        renderAllCamerasMap(cameras);
+        if (!cameras || cameras.length === 0) {
+          camerasList.innerHTML = '<p class="muted">No cameras registered for this case yet.</p>';
+          return;
+        }
+        camerasList.innerHTML = cameras.map(renderCameraCard).join("");
+        wireCameraEvents();
+        for (const cam of cameras) {
+          for (const v of cam.videos || []) {
+            if ((v.status === "running" || v.status === "queued") && v.latest_job && v.latest_job.id) {
+              pollJob(v.latest_job.id, v.id);
+            }
+          }
+        }
+      } catch (err) {
+        camerasList.innerHTML = "";
+        camerasError.textContent = err.message;
+        camerasError.hidden = false;
+      }
+    }
+
+    async function loadRoutes() {
+      try {
+        const data = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/routes`);
+        const routes = Array.isArray(data) ? data : (data.routes || []);
+        const status = data.status || (routes.length ? "current" : "not computed");
+        const approx = routes.filter((r) => r.source === "fallback_haversine");
+        routeStatusText.textContent = `Matrix status: ${status} (${routes.length} directional entries, ${approx.length} approximate).`;
+
+        if (approx.length > 0) {
+          approxRoutesWrap.hidden = false;
+          approxRoutesBody.innerHTML = approx
+            .map((r) => `
+              <tr>
+                <td>${escapeHtml(r.from_camera_name || r.from_camera)}</td>
+                <td>${escapeHtml(r.to_camera_name || r.to_camera)}</td>
+                <td>${escapeHtml(r.profile)}</td>
+                <td>${Math.round(r.distance_m)}</td>
+                <td>${Math.round(r.duration_s)}</td>
+                <td><span class="badge badge-queued">approximate</span></td>
+              </tr>
+            `)
+            .join("");
+        } else {
+          approxRoutesWrap.hidden = true;
+          approxRoutesBody.innerHTML = "";
+        }
+      } catch (err) {
+        routeStatusText.textContent = `Route status unavailable: ${err.message}`;
+      }
+    }
+
+    document.getElementById("addCameraForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      camFormError.hidden = true;
+      const btn = document.getElementById("addCamBtn");
+      btn.disabled = true;
+      try {
+        await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/cameras`, {
+          method: "POST",
+          body: {
+            name: document.getElementById("camName").value.trim(),
+            lat: parseFloat(document.getElementById("camLat").value),
+            lon: parseFloat(document.getElementById("camLon").value),
+          },
+        });
+        document.getElementById("camName").value = "";
+        await loadCameras();
+        await loadRoutes();
+      } catch (err) {
+        camFormError.textContent = err.message;
+        camFormError.hidden = false;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    recomputeRoutesBtn.addEventListener("click", async () => {
+      recomputeRoutesBtn.disabled = true;
+      try {
+        await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/routes/recompute`, {
+          method: "POST",
+        });
+        await loadRoutes();
+      } catch (err) {
+        routeStatusText.textContent = `Recompute failed: ${err.message}`;
+      } finally {
+        recomputeRoutesBtn.disabled = false;
+      }
+    });
+
+    async function loadBrowseDir(dirPath) {
+      const errEl = document.getElementById("browseErr");
+      const listEl = document.getElementById("browseList");
+      const pathInput = document.getElementById("browseCurrentPath");
+      const upBtn = document.getElementById("browseUpBtn");
+      errEl.hidden = true;
+      listEl.innerHTML = '<div class="muted" style="padding:10px;">Loading...</div>';
+
+      try {
+        const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
+        const data = await apiFetch(`/api/browse${qs}`);
+        pathInput.value = data.current;
+        browseParentPath = data.parent;
+        upBtn.disabled = !data.parent;
+
+        const items = [];
+        for (const d of data.dirs) {
+          items.push(`<button type="button" class="browse-item" data-kind="dir" data-path="${escapeHtml(d.path)}">[Folder] ${escapeHtml(d.name)}</button>`);
+        }
+        for (const f of data.files) {
+          items.push(`<button type="button" class="browse-item" data-kind="file" data-path="${escapeHtml(f.path)}">[Video] ${escapeHtml(f.name)}</button>`);
+        }
+        listEl.innerHTML = items.length
+          ? items.join("")
+          : '<div class="muted" style="padding:10px;">No folders or video files here.</div>';
+
+        for (const item of listEl.querySelectorAll(".browse-item")) {
+          item.addEventListener("click", () => {
+            if (item.dataset.kind === "dir") {
+              loadBrowseDir(item.dataset.path);
+            } else {
+              if (browseTargetInput) {
+                browseTargetInput.value = item.dataset.path;
+              }
+              document.getElementById("browseModal").hidden = true;
+            }
+          });
+        }
+      } catch (err) {
+        listEl.innerHTML = "";
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+      }
+    }
+
+    function openBrowseModal(targetInput) {
+      browseTargetInput = targetInput;
+      document.getElementById("browseModal").hidden = false;
+      const existing = targetInput.value.trim();
+      const initialDir = existing && existing.includes("/")
+        ? existing.slice(0, existing.lastIndexOf("/")) || "/"
+        : null;
+      loadBrowseDir(initialDir);
+    }
+
+    document.getElementById("browseCloseBtn").addEventListener("click", () => {
+      document.getElementById("browseModal").hidden = true;
+    });
+    document.getElementById("browseUpBtn").addEventListener("click", () => {
+      if (browseParentPath) loadBrowseDir(browseParentPath);
+    });
+
+    async function init() {
+      if (!caseId) {
+        noCaseMsg.hidden = false;
+        pageContent.hidden = true;
+        return;
+      }
+      initMaps();
+      await Promise.all([loadCaseDetails(), loadVideoFiles()]);
+      await Promise.all([loadCameras(), loadRoutes()]);
+    }
+
+    init();
+  </script>
+</body>
+</html>
+

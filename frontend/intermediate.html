@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Intermediate Results — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="navbar" id="navbar"></header>
+
+  <main class="container">
+    <div id="noCaseMsg" class="msg-error" hidden>
+      No case selected. <a href="case_new.html">Go to Home</a> to select or create a case.
+    </div>
+
+    <div id="pageContent">
+      <div class="card">
+        <h1 id="caseHeading">Intermediate Results</h1>
+        <p id="caseMeta" class="muted"></p>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="cameraSelect">1. Camera</label>
+            <select id="cameraSelect" disabled>
+              <option value="">-- select camera --</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="videoSelect">2. Footage</label>
+            <select id="videoSelect" disabled>
+              <option value="">-- select footage --</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row" style="max-width:420px;">
+          <label for="stageSelect">3. Pipeline Stage</label>
+          <select id="stageSelect">
+            <option value="rtdetr">RT-DETR (Object Detection)</option>
+          </select>
+        </div>
+        <div id="viewerMsg" class="msg-info" hidden></div>
+        <div id="viewerErr" class="msg-error" hidden></div>
+      </div>
+
+    <div class="card" id="viewerCard" hidden>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <div>
+          <strong id="frameLabel">Frame 0 / 0</strong>
+          <span id="frameTime" class="muted" style="margin-left:10px;"></span>
+        </div>
+        <div id="detCount" class="muted"></div>
+      </div>
+
+      <div class="frame-viewer">
+        <button type="button" class="secondary frame-nav-btn" id="prevBtn" title="Previous frame">&lt;</button>
+        <div class="frame-stage" id="frameStage">
+          <img id="frameImg" alt="Sampled video frame">
+          <canvas id="overlayCanvas"></canvas>
+        </div>
+        <button type="button" class="secondary frame-nav-btn" id="nextBtn" title="Next frame">&gt;</button>
+      </div>
+
+      <div class="form-row" style="margin-top:12px;">
+        <input type="range" id="frameSlider" min="0" max="0" value="0" style="width:100%;">
+      </div>
+
+      <h3>Detections in this frame</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Class</th>
+            <th>Confidence</th>
+            <th>Bounding Box (px)</th>
+          </tr>
+        </thead>
+        <tbody id="detTableBody">
+          <tr><td colspan="3" class="muted">None</td></tr>
+        </tbody>
+      </table>
+    </div>
+    </div>
+  </main>
+
+  <script src="common.js"></script>
+  <script>
+    const caseId = getQueryParam("case");
+    renderNav("intermediate", caseId);
+    requireAuth();
+
+    const noCaseMsg = document.getElementById("noCaseMsg");
+    const pageContent = document.getElementById("pageContent");
+    const caseHeading = document.getElementById("caseHeading");
+    const caseMeta = document.getElementById("caseMeta");
+    const cameraSelect = document.getElementById("cameraSelect");
+    const videoSelect = document.getElementById("videoSelect");
+    const viewerMsg = document.getElementById("viewerMsg");
+    const viewerErr = document.getElementById("viewerErr");
+    const viewerCard = document.getElementById("viewerCard");
+    const frameImg = document.getElementById("frameImg");
+    const overlayCanvas = document.getElementById("overlayCanvas");
+    const frameLabel = document.getElementById("frameLabel");
+    const frameTime = document.getElementById("frameTime");
+    const detCount = document.getElementById("detCount");
+    const prevBtn = document.getElementById("prevBtn");
+    const nextBtn = document.getElementById("nextBtn");
+    const frameSlider = document.getElementById("frameSlider");
+    const detTableBody = document.getElementById("detTableBody");
+
+    const CLASS_COLOURS = {
+      person: "#22c55e",
+      bicycle: "#06b6d4",
+      car: "#3b82f6",
+      motorcycle: "#f59e0b",
+      bus: "#a855f7",
+      truck: "#ef4444",
+    };
+
+    let camerasCache = [];
+    let currentVideoId = null;
+    let frameIndices = [];
+    let videoFps = 25;
+    let videoStartMs = 0;
+    let currentPos = 0;
+    let currentDets = [];
+
+    async function loadCaseDetails() {
+      const c = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}`);
+      caseHeading.textContent = `Intermediate Results — ${c.case_number}: ${c.title}`;
+      caseMeta.textContent = `Investigator: ${c.investigator} | Status: ${c.status}`;
+    }
+
+    async function loadCameras() {
+      cameraSelect.innerHTML = '<option value="">-- select camera --</option>';
+      cameraSelect.disabled = true;
+      videoSelect.innerHTML = '<option value="">-- select footage --</option>';
+      videoSelect.disabled = true;
+      viewerCard.hidden = true;
+      viewerMsg.hidden = true;
+      if (!caseId) return;
+
+      camerasCache = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/cameras`);
+      if (camerasCache.length === 0) {
+        viewerMsg.textContent = "No cameras in this case yet.";
+        viewerMsg.hidden = false;
+        return;
+      }
+      cameraSelect.innerHTML = '<option value="">-- select camera --</option>' +
+        camerasCache.map((c) => `<option value="${escapeHtml(c.id)}">#${escapeHtml(c.label_no)} — ${escapeHtml(c.name)}</option>`).join("");
+      cameraSelect.disabled = false;
+      cameraSelect.value = camerasCache[0].id;
+      onCameraChange();
+    }
+
+    function onCameraChange() {
+      const camId = cameraSelect.value;
+      const cam = camerasCache.find((c) => c.id === camId);
+      const videos = cam ? (cam.videos || []) : [];
+      videoSelect.innerHTML = '<option value="">-- select footage --</option>';
+      viewerCard.hidden = true;
+      viewerMsg.hidden = true;
+
+      if (!cam || videos.length === 0) {
+        videoSelect.disabled = true;
+        if (cam) {
+          viewerMsg.textContent = "No footage added to this camera yet.";
+          viewerMsg.hidden = false;
+        }
+        return;
+      }
+
+      videoSelect.innerHTML = '<option value="">-- select footage --</option>' +
+        videos.map((v) => {
+          const name = v.file_path.split("/").pop();
+          return `<option value="${escapeHtml(v.id)}">${escapeHtml(name)} (${escapeHtml(v.status)})</option>`;
+        }).join("");
+      videoSelect.disabled = false;
+      videoSelect.value = videos[0].id;
+      onVideoChange();
+    }
+
+    async function onVideoChange() {
+      viewerErr.hidden = true;
+      viewerMsg.hidden = true;
+      viewerCard.hidden = true;
+      currentVideoId = videoSelect.value || null;
+      if (!currentVideoId) return;
+
+      try {
+        const data = await apiFetch(`/api/videos/${encodeURIComponent(currentVideoId)}/frames`);
+        if (data.status !== "done" || !data.frame_indices || data.frame_indices.length === 0) {
+          viewerMsg.textContent = `This footage is not processed yet (status: ${data.status}). Process it on the Cameras page first.`;
+          viewerMsg.hidden = false;
+          return;
+        }
+
+        frameIndices = data.frame_indices;
+        videoFps = Number(data.fps) || 25;
+        videoStartMs = new Date(data.start_time).getTime();
+        currentPos = 0;
+
+        frameSlider.min = 0;
+        frameSlider.max = Math.max(0, frameIndices.length - 1);
+        frameSlider.value = 0;
+
+        viewerCard.hidden = false;
+        await showFrame(0);
+      } catch (err) {
+        viewerErr.textContent = err.message;
+        viewerErr.hidden = false;
+      }
+    }
+
+    function drawBoxes() {
+      const imgW = frameImg.naturalWidth;
+      const imgH = frameImg.naturalHeight;
+      const dispW = frameImg.clientWidth;
+      const dispH = frameImg.clientHeight;
+      if (!imgW || !imgH || !dispW || !dispH) return;
+
+      overlayCanvas.width = dispW;
+      overlayCanvas.height = dispH;
+      overlayCanvas.style.left = `${frameImg.offsetLeft}px`;
+      overlayCanvas.style.top = `${frameImg.offsetTop}px`;
+
+      const ctx = overlayCanvas.getContext("2d");
+      ctx.clearRect(0, 0, dispW, dispH);
+
+      const scaleX = dispW / imgW;
+      const scaleY = dispH / imgH;
+
+      ctx.font = "bold 12px system-ui, sans-serif";
+      ctx.textBaseline = "top";
+
+      for (const d of currentDets) {
+        const x = d.x1 * scaleX;
+        const y = d.y1 * scaleY;
+        const w = (d.x2 - d.x1) * scaleX;
+        const h = (d.y2 - d.y1) * scaleY;
+        const color = CLASS_COLOURS[d.det_class] || "#eab308";
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, w, h);
+
+        const label = `${d.det_class} ${(Number(d.det_conf) * 100).toFixed(0)}%`;
+        const textW = ctx.measureText(label).width + 8;
+        const labelY = y >= 18 ? y - 18 : y;
+
+        ctx.fillStyle = color;
+        ctx.fillRect(x, labelY, textW, 18);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, x + 4, labelY + 3);
+      }
+    }
+
+    async function showFrame(pos) {
+      if (pos < 0 || pos >= frameIndices.length) return;
+      currentPos = pos;
+      const frameIdx = frameIndices[pos];
+
+      frameSlider.value = pos;
+      prevBtn.disabled = pos === 0;
+      nextBtn.disabled = pos === frameIndices.length - 1;
+
+      const tsIso = new Date(videoStartMs + (frameIdx / videoFps) * 1000).toISOString();
+      frameLabel.textContent = `Frame ${pos + 1} / ${frameIndices.length} (index ${frameIdx})`;
+      frameTime.textContent = formatTime(tsIso);
+
+      const [dets] = await Promise.all([
+        apiFetch(`/api/videos/${encodeURIComponent(currentVideoId)}/detections?frame_idx=${frameIdx}`),
+        new Promise((resolve) => {
+          frameImg.onload = () => resolve();
+          frameImg.onerror = () => resolve();
+          frameImg.src = `/api/videos/${encodeURIComponent(currentVideoId)}/frame/${frameIdx}.jpg`;
+        }),
+      ]);
+
+      currentDets = dets || [];
+      detCount.textContent = `${currentDets.length} object(s) detected`;
+      drawBoxes();
+
+      if (currentDets.length === 0) {
+        detTableBody.innerHTML = '<tr><td colspan="3" class="muted">No objects detected in this frame.</td></tr>';
+      } else {
+        detTableBody.innerHTML = currentDets
+          .map((d) => `
+            <tr>
+              <td><strong>${escapeHtml(d.det_class)}</strong></td>
+              <td>${(Number(d.det_conf) * 100).toFixed(1)}%</td>
+              <td>[${Math.round(d.x1)}, ${Math.round(d.y1)}, ${Math.round(d.x2)}, ${Math.round(d.y2)}]</td>
+            </tr>
+          `)
+          .join("");
+      }
+    }
+
+    cameraSelect.addEventListener("change", onCameraChange);
+    videoSelect.addEventListener("change", onVideoChange);
+    prevBtn.addEventListener("click", () => showFrame(currentPos - 1));
+    nextBtn.addEventListener("click", () => showFrame(currentPos + 1));
+    frameSlider.addEventListener("input", () => showFrame(Number(frameSlider.value)));
+    window.addEventListener("resize", drawBoxes);
+    window.addEventListener("keydown", (e) => {
+      if (viewerCard.hidden) return;
+      if (e.key === "ArrowLeft" && currentPos > 0) showFrame(currentPos - 1);
+      if (e.key === "ArrowRight" && currentPos < frameIndices.length - 1) showFrame(currentPos + 1);
+    });
+
+    (async () => {
+      if (!caseId) {
+        noCaseMsg.hidden = false;
+        pageContent.hidden = true;
+        return;
+      }
+      await Promise.all([loadCaseDetails(), loadCameras()]);
+    })();
+  </script>
+</body>
+</html>
+

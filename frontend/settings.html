@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Settings — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="navbar" id="navbar"></header>
+
+  <main class="container">
+    <div id="noCaseMsg" class="msg-error" hidden>
+      No case selected. <a href="case_new.html">Go to Home</a> to select or create a case.
+    </div>
+
+    <div id="pageContent">
+      <div class="card">
+        <h1 id="caseHeading">Case Settings</h1>
+        <p id="caseMeta" class="muted"></p>
+        <div id="statusMsg" class="msg-info" hidden></div>
+        <div id="errorMsg" class="msg-error" hidden></div>
+      </div>
+
+      <div class="card" id="settingsCard" hidden>
+        <p class="msg-info">Applies to videos processed after saving.</p>
+        <form id="settingsForm">
+          <div id="settingsFields"></div>
+          <button type="submit" id="saveBtn">Save Settings</button>
+        </form>
+      </div>
+    </div>
+  </main>
+
+  <script src="common.js"></script>
+  <script>
+    const caseId = getQueryParam("case");
+    renderNav("settings", caseId);
+    requireAuth();
+
+    const noCaseMsg = document.getElementById("noCaseMsg");
+    const pageContent = document.getElementById("pageContent");
+    const caseHeading = document.getElementById("caseHeading");
+    const caseMeta = document.getElementById("caseMeta");
+    const settingsCard = document.getElementById("settingsCard");
+    const settingsFields = document.getElementById("settingsFields");
+    const statusMsg = document.getElementById("statusMsg");
+    const errorMsg = document.getElementById("errorMsg");
+    const saveBtn = document.getElementById("saveBtn");
+
+    let currentMeta = {};
+
+    async function loadCaseDetails() {
+      const c = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}`);
+      caseHeading.textContent = `Settings — ${c.case_number}: ${c.title}`;
+      caseMeta.textContent = `Investigator: ${c.investigator} | Status: ${c.status}`;
+    }
+
+    async function loadSettings() {
+      errorMsg.hidden = true;
+      statusMsg.hidden = true;
+      try {
+        const data = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/settings`);
+        currentMeta = data.meta || {};
+        const values = data.values || {};
+
+        const groups = new Map();
+        for (const [key, meta] of Object.entries(currentMeta)) {
+          const g = meta.group || "General";
+          if (!groups.has(g)) groups.set(g, []);
+          groups.get(g).push([key, meta]);
+        }
+
+        settingsFields.innerHTML = Array.from(groups.entries())
+          .map(([groupName, entries]) => {
+            const rowsHtml = entries
+              .map(([key, meta]) => {
+                const val = values[key] !== undefined ? values[key] : meta.default;
+                let inputHtml = "";
+                if (meta.type === "number") {
+                  inputHtml = `<input type="number" id="setting-${escapeHtml(key)}" value="${escapeHtml(val)}" min="${meta.min ?? ""}" max="${meta.max ?? ""}" step="${meta.step ?? "any"}" required>`;
+                } else if (meta.type === "multiselect") {
+                  const selected = new Set(Array.isArray(val) ? val : []);
+                  const boxes = (meta.options || [])
+                    .map((opt) => {
+                      const checked = selected.has(opt) ? "checked" : "";
+                      return `<label class="checkbox-item"><input type="checkbox" class="setting-cb-${escapeHtml(key)}" value="${escapeHtml(opt)}" ${checked}> ${escapeHtml(opt)}</label>`;
+                    })
+                    .join("");
+                  inputHtml = `<div class="checkbox-grid" id="setting-${escapeHtml(key)}">${boxes}</div>`;
+                } else if (meta.type === "list") {
+                  const listText = Array.isArray(val) ? val.join(", ") : String(val);
+                  inputHtml = `<input type="text" id="setting-${escapeHtml(key)}" value="${escapeHtml(listText)}">`;
+                } else {
+                  inputHtml = `<input type="text" id="setting-${escapeHtml(key)}" value="${escapeHtml(val)}">`;
+                }
+
+                const defDisplay = Array.isArray(meta.default) ? meta.default.join(", ") : meta.default;
+                return `
+                  <div class="form-row" style="padding-bottom:12px; border-bottom:1px solid #eef0f3;">
+                    <label for="setting-${escapeHtml(key)}">${escapeHtml(meta.label || key)}</label>
+                    <div class="muted" style="margin-bottom:6px;">${escapeHtml(meta.description || "")} (Default: <code>${escapeHtml(defDisplay)}</code>)</div>
+                    <div style="display:flex; gap:8px; align-items:flex-start;">
+                      ${inputHtml}
+                      <button type="button" class="secondary reset-btn" data-key="${escapeHtml(key)}" style="white-space:nowrap;">Reset to default</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("");
+
+            return `
+              <section style="margin-bottom:16px;">
+                <h2>${escapeHtml(groupName)}</h2>
+                ${rowsHtml}
+              </section>
+            `;
+          })
+          .join("");
+
+        for (const btn of document.querySelectorAll(".reset-btn")) {
+          btn.addEventListener("click", () => {
+            const k = btn.dataset.key;
+            const meta = currentMeta[k];
+            if (!meta) return;
+            if (meta.type === "multiselect") {
+              const defaults = new Set(Array.isArray(meta.default) ? meta.default : []);
+              for (const cb of document.querySelectorAll(`.setting-cb-${k}`)) {
+                cb.checked = defaults.has(cb.value);
+              }
+              return;
+            }
+            const input = document.getElementById(`setting-${k}`);
+            if (!input) return;
+            input.value = Array.isArray(meta.default) ? meta.default.join(", ") : meta.default;
+          });
+        }
+
+        settingsCard.hidden = false;
+      } catch (err) {
+        errorMsg.textContent = err.message;
+        errorMsg.hidden = false;
+      }
+    }
+
+    document.getElementById("settingsForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errorMsg.hidden = true;
+      statusMsg.hidden = true;
+      saveBtn.disabled = true;
+
+      const payload = {};
+      for (const [key, meta] of Object.entries(currentMeta)) {
+        if (meta.type === "multiselect") {
+          payload[key] = Array.from(document.querySelectorAll(`.setting-cb-${key}:checked`))
+            .map((cb) => cb.value);
+          continue;
+        }
+        const input = document.getElementById(`setting-${key}`);
+        if (!input) continue;
+        if (meta.type === "number") {
+          payload[key] = parseFloat(input.value);
+        } else if (meta.type === "list") {
+          payload[key] = input.value
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        } else {
+          payload[key] = input.value.trim();
+        }
+      }
+
+      try {
+        await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/settings`, {
+          method: "PUT",
+          body: { settings: payload },
+        });
+        statusMsg.textContent = "Settings saved.";
+        statusMsg.hidden = false;
+      } catch (err) {
+        errorMsg.textContent = err.message;
+        errorMsg.hidden = false;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    (async () => {
+      if (!caseId) {
+        noCaseMsg.hidden = false;
+        pageContent.hidden = true;
+        return;
+      }
+      await Promise.all([loadCaseDetails(), loadSettings()]);
+    })();
+  </script>
+</body>
+</html>

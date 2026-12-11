@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body class="login-page">
+  <div class="login-wrap">
+    <div class="card">
+      <h1>Login</h1>
+      <div id="errorBox" class="msg-error" hidden></div>
+      <form id="loginForm">
+        <div class="form-row">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" required autocomplete="username">
+        </div>
+        <div class="form-row">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" required autocomplete="current-password">
+        </div>
+        <button type="submit" id="loginBtn">Sign in</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="common.js"></script>
+  <script>
+    const form = document.getElementById("loginForm");
+    const errorBox = document.getElementById("errorBox");
+    const loginBtn = document.getElementById("loginBtn");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errorBox.hidden = true;
+      loginBtn.disabled = true;
+      try {
+        await apiFetch("/api/login", {
+          method: "POST",
+          body: {
+            username: document.getElementById("username").value.trim(),
+            password: document.getElementById("password").value,
+          },
+        });
+        window.location.href = "case_new.html";
+      } catch (err) {
+        errorBox.textContent = err.message || "Login failed";
+        errorBox.hidden = false;
+      } finally {
+        loginBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+
+</html>

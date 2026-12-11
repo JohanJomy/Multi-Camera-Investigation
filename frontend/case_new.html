@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cases — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="navbar" id="navbar"></header>
+
+  <main class="container">
+    <div class="card">
+      <h1>Create Case</h1>
+      <div id="formError" class="msg-error" hidden></div>
+      <form id="caseForm">
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="caseNumber">Case Number</label>
+            <input id="caseNumber" type="text" required placeholder="e.g. CASE-2026-001">
+          </div>
+          <div class="form-row">
+            <label for="investigator">Investigator Name</label>
+            <input id="investigator" type="text" required placeholder="Investigator name">
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="title">Title</label>
+          <input id="title" type="text" required placeholder="Short case title">
+        </div>
+        <div class="form-row">
+          <label for="description">Description</label>
+          <textarea id="description" placeholder="Optional case notes"></textarea>
+        </div>
+        <button type="submit" id="createBtn">Create Case</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Existing Cases</h2>
+      <div id="casesError" class="msg-error" hidden></div>
+      <table>
+        <thead>
+          <tr>
+            <th>Case Number</th>
+            <th>Title</th>
+            <th>Investigator</th>
+            <th>Status</th>
+            <th>Created</th>
+          </tr>
+        </thead>
+        <tbody id="casesBody">
+          <tr><td colspan="5" class="muted">Loading cases...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="common.js"></script>
+  <script>
+    renderNav("cases", null);
+    requireAuth();
+
+    const caseForm = document.getElementById("caseForm");
+    const formError = document.getElementById("formError");
+    const casesError = document.getElementById("casesError");
+    const casesBody = document.getElementById("casesBody");
+    const createBtn = document.getElementById("createBtn");
+
+    async function loadCases() {
+      casesError.hidden = true;
+      try {
+        const cases = await apiFetch("/api/cases");
+        if (!cases || cases.length === 0) {
+          casesBody.innerHTML = '<tr><td colspan="5" class="muted">No cases yet.</td></tr>';
+          return;
+        }
+        casesBody.innerHTML = cases
+          .map((c) => `
+            <tr class="clickable-row" data-href="cameras.html?case=${encodeURIComponent(c.id)}">
+              <td><strong>${escapeHtml(c.case_number)}</strong></td>
+              <td>${escapeHtml(c.title)}</td>
+              <td>${escapeHtml(c.investigator)}</td>
+              <td><span class="badge">${escapeHtml(c.status)}</span></td>
+              <td>${escapeHtml(formatTime(c.created_at))}</td>
+            </tr>
+          `)
+          .join("");
+        for (const row of casesBody.querySelectorAll(".clickable-row")) {
+          row.addEventListener("click", () => {
+            window.location.href = row.dataset.href;
+          });
+        }
+      } catch (err) {
+        casesBody.innerHTML = '<tr><td colspan="5" class="muted">Unable to load cases.</td></tr>';
+        casesError.textContent = err.message;
+        casesError.hidden = false;
+      }
+    }
+
+    caseForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      formError.hidden = true;
+      createBtn.disabled = true;
+      try {
+        const created = await apiFetch("/api/cases", {
+          method: "POST",
+          body: {
+            case_number: document.getElementById("caseNumber").value.trim(),
+            title: document.getElementById("title").value.trim(),
+            description: document.getElementById("description").value.trim() || null,
+            investigator: document.getElementById("investigator").value.trim(),
+          },
+        });
+        window.location.href = `cameras.html?case=${encodeURIComponent(created.id)}`;
+      } catch (err) {
+        formError.textContent = err.message || "Failed to create case";
+        formError.hidden = false;
+      } finally {
+        createBtn.disabled = false;
+      }
+    });
+
+    loadCases();
+  </script>
+</body>
+</html>
+
