@@ -36,6 +36,8 @@
           <label for="stageSelect">3. Pipeline Stage</label>
           <select id="stageSelect">
             <option value="rtdetr">RT-DETR (Object Detection)</option>
+            <option value="bytetrack">ByteTrack (Tracklets)</option>
+            <option value="crops">Crop Selection (Best Crops)</option>
           </select>
         </div>
         <div id="viewerMsg" class="msg-info" hidden></div>
@@ -68,15 +70,25 @@
       <table>
         <thead>
           <tr>
+            <th>Tracklet</th>
             <th>Class</th>
             <th>Confidence</th>
+            <th>Crop / Quality</th>
             <th>Bounding Box (px)</th>
           </tr>
         </thead>
         <tbody id="detTableBody">
-          <tr><td colspan="3" class="muted">None</td></tr>
+          <tr><td colspan="5" class="muted">None</td></tr>
         </tbody>
       </table>
+
+      <div id="detailPanel" class="card" style="margin-top:16px; background:#f9fafb;" hidden>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <h3 style="margin:0;">Selected Detection &amp; Tracklet</h3>
+          <button type="button" class="secondary" id="closeDetailBtn">Close</button>
+        </div>
+        <div id="detailBody" style="margin-top:10px;"></div>
+      </div>
     </div>
     </div>
   </main>
@@ -93,11 +105,14 @@
     const caseMeta = document.getElementById("caseMeta");
     const cameraSelect = document.getElementById("cameraSelect");
     const videoSelect = document.getElementById("videoSelect");
+    const stageSelect = document.getElementById("stageSelect");
     const viewerMsg = document.getElementById("viewerMsg");
     const viewerErr = document.getElementById("viewerErr");
     const viewerCard = document.getElementById("viewerCard");
     const frameImg = document.getElementById("frameImg");
     const overlayCanvas = document.getElementById("overlayCanvas");
+    const detailPanel = document.getElementById("detailPanel");
+    const detailBody = document.getElementById("detailBody");
     const frameLabel = document.getElementById("frameLabel");
     const frameTime = document.getElementById("frameTime");
     const detCount = document.getElementById("detCount");
@@ -115,6 +130,26 @@
       truck: "#ef4444",
     };
 
+    const TRACK_PALETTE = [
+      "#22c55e", "#3b82f6", "#f59e0b", "#ef4444", "#a855f7",
+      "#06b6d4", "#ec4899", "#84cc16", "#f97316", "#6366f1",
+    ];
+
+    function trackColor(trackKey) {
+      if (trackKey === null || trackKey === undefined) return "#9ca3af";
+      return TRACK_PALETTE[Math.abs(Number(trackKey)) % TRACK_PALETTE.length];
+    }
+
+    function visibleDets() {
+      if (stageSelect.value === "bytetrack") {
+        return currentDets.filter((d) => d.tracklet_id !== null && d.tracklet_id !== undefined);
+      }
+      if (stageSelect.value === "crops") {
+        return currentDets.filter((d) => d.crop_rank !== null && d.crop_rank !== undefined);
+      }
+      return currentDets;
+    }
+
     let camerasCache = [];
     let currentVideoId = null;
     let frameIndices = [];
@@ -122,6 +157,7 @@
     let videoStartMs = 0;
     let currentPos = 0;
     let currentDets = [];
+    let drawnBoxes = [];
 
     async function loadCaseDetails() {
       const c = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}`);
@@ -227,29 +263,134 @@
 
       const scaleX = dispW / imgW;
       const scaleY = dispH / imgH;
+      const stage = stageSelect.value;
+      const useTrackColor = stage === "bytetrack" || stage === "crops";
+      const dets = visibleDets();
+      drawnBoxes = [];
 
       ctx.font = "bold 12px system-ui, sans-serif";
       ctx.textBaseline = "top";
 
-      for (const d of currentDets) {
+      for (const d of dets) {
         const x = d.x1 * scaleX;
         const y = d.y1 * scaleY;
         const w = (d.x2 - d.x1) * scaleX;
         const h = (d.y2 - d.y1) * scaleY;
-        const color = CLASS_COLOURS[d.det_class] || "#eab308";
+        const color = useTrackColor ? trackColor(d.track_key) : (CLASS_COLOURS[d.det_class] || "#eab308");
+        drawnBoxes.push({ det: d, x, y, w, h });
 
         ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = (stage === "crops" && d.crop_rank === 1) ? 3 : 2;
         ctx.strokeRect(x, y, w, h);
 
-        const label = `${d.det_class} ${(Number(d.det_conf) * 100).toFixed(0)}%`;
+        const prefix = useTrackColor && d.track_key !== null ? `#${d.track_key} ` : "";
+        const bestTag = stage === "crops"
+          ? (d.crop_rank === 1 ? "★ Best " : (d.crop_rank ? `Top#${d.crop_rank} ` : ""))
+          : "";
+        const qTag = stage === "crops" && d.crop_quality !== null && d.crop_quality !== undefined
+          ? ` Q:${Number(d.crop_quality).toFixed(2)}`
+          : "";
+        const label = `${bestTag}${prefix}${d.det_class} ${(Number(d.det_conf) * 100).toFixed(0)}%${qTag}`;
         const textW = ctx.measureText(label).width + 8;
         const labelY = y >= 18 ? y - 18 : y;
 
-        ctx.fillStyle = color;
+        ctx.fillStyle = (stage === "crops" && d.crop_rank === 1) ? "#b45309" : color;
         ctx.fillRect(x, labelY, textW, 18);
         ctx.fillStyle = "#ffffff";
         ctx.fillText(label, x + 4, labelY + 3);
+      }
+    }
+
+    async function showDetectionDetail(detId) {
+      detailPanel.hidden = false;
+      detailBody.innerHTML = '<div class="muted">Loading details...</div>';
+      try {
+        const data = await apiFetch(`/api/detections/${detId}`);
+        const d = data.detection;
+        const t = data.tracklet;
+        const cropsList = data.crops || [];
+        const cropsHtml = cropsList.length
+          ? `
+            <div style="margin-top:10px;">
+              <strong>Saved Tracklet Crops (${cropsList.length}):</strong>
+              <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:8px;">
+                ${cropsList.map((c) => `
+                  <div style="border:1px solid #d5d9e0; border-radius:4px; padding:6px; background:#fff; text-align:center;">
+                    <img src="/media/${encodeURIComponent(c.crop_path).replaceAll("%2F", "/")}" alt="crop rank ${c.rank}" style="max-height:140px; max-width:140px; display:block; margin:0 auto 4px;">
+                    <div style="font-size:12px;">
+                      <strong>${c.rank === 1 ? "★ Best (#1)" : `#${c.rank}`}</strong><br>
+                      Q: ${Number(c.quality).toFixed(3)}<br>
+                      Sharp: ${Math.round(c.sharpness)} | ${c.area_px}px
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          `
+          : "";
+
+        const trackHtml = t
+          ? `
+            <p><strong>Tracklet #${escapeHtml(t.track_key)}</strong> (<code>${escapeHtml(t.id)}</code>)</p>
+            <p>Subject Type: <strong>${escapeHtml(t.subject_type)}</strong> | Dominant Class: <strong>${escapeHtml(t.det_class)}</strong> | Best Quality: <strong>${Number(t.quality).toFixed(3)}</strong> | Status: <span class="badge">${escapeHtml(t.status)}</span></p>
+            <p>Frames: ${t.first_frame} &ndash; ${t.last_frame} (${t.n_detections} detections)</p>
+            <p>Time Range: ${escapeHtml(formatTime(t.first_seen))} &ndash; ${escapeHtml(formatTime(t.last_seen))}</p>
+            ${cropsHtml}
+          `
+          : '<p class="muted">No tracklet assigned (track shorter than min_tracklet_len or untracked).</p>';
+        detailBody.innerHTML = `
+          <p>Detection ID: <code>${d.id}</code> | Class: <strong>${escapeHtml(d.det_class)}</strong> (${(Number(d.det_conf) * 100).toFixed(1)}%)</p>
+          ${trackHtml}
+        `;
+      } catch (err) {
+        detailBody.innerHTML = `<div class="msg-error">${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function renderDetTable() {
+      const dets = visibleDets();
+      const stage = stageSelect.value;
+      detCount.textContent = stage === "crops"
+        ? `${dets.length} selected crop(s) in this frame`
+        : stage === "bytetrack"
+          ? `${dets.length} tracked object(s)`
+          : `${dets.length} object(s) detected`;
+
+      if (dets.length === 0) {
+        const emptyMsg = stage === "crops"
+          ? "No selected best crops in this frame."
+          : stage === "bytetrack"
+            ? "No tracklets in this frame."
+            : "No objects detected in this frame.";
+        detTableBody.innerHTML = `<tr><td colspan="5" class="muted">${emptyMsg}</td></tr>`;
+        return;
+      }
+
+      detTableBody.innerHTML = dets
+        .map((d) => {
+          const trackLabel = d.tracklet_id ? `#${escapeHtml(d.track_key)}` : '<span class="muted">-</span>';
+          let cropLabel = '<span class="muted">-</span>';
+          if (d.crop_rank === 1) {
+            cropLabel = `<strong>&#9733; Best</strong> (Q: ${Number(d.crop_quality).toFixed(3)})`;
+          } else if (d.crop_rank) {
+            cropLabel = `Top #${d.crop_rank} (Q: ${Number(d.crop_quality).toFixed(3)})`;
+          }
+          return `
+            <tr class="clickable-row" data-det-id="${d.id}">
+              <td>${trackLabel}</td>
+              <td><strong>${escapeHtml(d.det_class)}</strong></td>
+              <td>${(Number(d.det_conf) * 100).toFixed(1)}%</td>
+              <td>${cropLabel}</td>
+              <td>[${Math.round(d.x1)}, ${Math.round(d.y1)}, ${Math.round(d.x2)}, ${Math.round(d.y2)}]</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      for (const row of detTableBody.querySelectorAll(".clickable-row")) {
+        row.addEventListener("click", () => {
+          showDetectionDetail(Number(row.dataset.detId));
+        });
       }
     }
 
@@ -261,6 +402,7 @@
       frameSlider.value = pos;
       prevBtn.disabled = pos === 0;
       nextBtn.disabled = pos === frameIndices.length - 1;
+      detailPanel.hidden = true;
 
       const tsIso = new Date(videoStartMs + (frameIdx / videoFps) * 1000).toISOString();
       frameLabel.textContent = `Frame ${pos + 1} / ${frameIndices.length} (index ${frameIdx})`;
@@ -276,23 +418,32 @@
       ]);
 
       currentDets = dets || [];
-      detCount.textContent = `${currentDets.length} object(s) detected`;
       drawBoxes();
-
-      if (currentDets.length === 0) {
-        detTableBody.innerHTML = '<tr><td colspan="3" class="muted">No objects detected in this frame.</td></tr>';
-      } else {
-        detTableBody.innerHTML = currentDets
-          .map((d) => `
-            <tr>
-              <td><strong>${escapeHtml(d.det_class)}</strong></td>
-              <td>${(Number(d.det_conf) * 100).toFixed(1)}%</td>
-              <td>[${Math.round(d.x1)}, ${Math.round(d.y1)}, ${Math.round(d.x2)}, ${Math.round(d.y2)}]</td>
-            </tr>
-          `)
-          .join("");
-      }
+      renderDetTable();
     }
+
+    overlayCanvas.addEventListener("click", (e) => {
+      const rect = overlayCanvas.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      for (let i = drawnBoxes.length - 1; i >= 0; i--) {
+        const b = drawnBoxes[i];
+        if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
+          showDetectionDetail(b.det.id);
+          return;
+        }
+      }
+    });
+
+    document.getElementById("closeDetailBtn").addEventListener("click", () => {
+      detailPanel.hidden = true;
+    });
+
+    stageSelect.addEventListener("change", () => {
+      detailPanel.hidden = true;
+      drawBoxes();
+      renderDetTable();
+    });
 
     cameraSelect.addEventListener("change", onCameraChange);
     videoSelect.addEventListener("change", onVideoChange);

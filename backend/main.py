@@ -7,13 +7,14 @@ from uuid import UUID
 
 import cv2
 from fastapi import Depends, FastAPI, HTTPException, Response, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
 import auth
 import config
+import crops
 import db
 import ingest
 import settings_svc
@@ -353,6 +354,7 @@ def delete_video(video_id: UUID, user: str = Depends(auth.require_user)):
                 raise HTTPException(status_code=404, detail="Video not found")
             db.write_audit(cur, user, "video_delete", "video", video_id)
         conn.commit()
+    crops.clear_video_crops(video_id)
     return {"ok": True}
 
 
@@ -444,14 +446,53 @@ def get_video_detections(video_id: UUID, frame_idx: int, user: str = Depends(aut
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, tracklet_id, frame_idx, ts, x1, y1, x2, y2, det_class, det_conf, track_key
-                FROM detection
-                WHERE video_id = %s AND frame_idx = %s
-                ORDER BY det_conf DESC
+                SELECT d.id, d.tracklet_id, d.frame_idx, d.ts, d.x1, d.y1, d.x2, d.y2,
+                       d.det_class, d.det_conf, d.track_key,
+                       tc.rank AS crop_rank, tc.quality AS crop_quality
+                FROM detection d
+                LEFT JOIN tracklet_crop tc ON tc.detection_id = d.id
+                WHERE d.video_id = %s AND d.frame_idx = %s
+                ORDER BY d.det_conf DESC
                 """,
                 (video_id, frame_idx),
             )
             return cur.fetchall()
+
+
+@app.get("/api/detections/{detection_id}")
+def get_detection_detail(detection_id: int, user: str = Depends(auth.require_user)):
+    with db.get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM detection WHERE id = %s", (detection_id,))
+            det = cur.fetchone()
+            if not det:
+                raise HTTPException(status_code=404, detail="Detection not found")
+
+            tracklet = None
+            crops_list = []
+            if det["tracklet_id"]:
+                cur.execute("SELECT * FROM tracklet WHERE id = %s", (det["tracklet_id"],))
+                tracklet = cur.fetchone()
+                cur.execute(
+                    """
+                    SELECT id, detection_id, rank, crop_path, sharpness, area_px, quality
+                    FROM tracklet_crop
+                    WHERE tracklet_id = %s
+                    ORDER BY rank ASC
+                    """,
+                    (det["tracklet_id"],),
+                )
+                crops_list = cur.fetchall()
+            return {"detection": det, "tracklet": tracklet, "crops": crops_list}
+
+
+@app.get("/media/{relative_path:path}")
+def serve_media(relative_path: str, user: str = Depends(auth.require_user)):
+    base = config.DATA_DIR.resolve()
+    target = (base / relative_path).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media file not found")
+    return FileResponse(target)
 
 
 app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIR), html=True), name="frontend")

@@ -1,3 +1,4 @@
+from collections import Counter
 import queue
 import threading
 from datetime import timedelta
@@ -8,9 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 
 import auth
+import config
+import crops
 import db
 import detector
 import settings_svc
+import tracker
 
 router = APIRouter(prefix="/api", tags=["ingest"])
 
@@ -109,9 +113,10 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                 return
 
             settings = job_row["settings_snapshot"]
-            # Clear previous detections/tracklets on re-ingest (Section 5.3)
+            # Clear previous detections/tracklets/crops on re-ingest (Section 5.3)
             cur.execute("DELETE FROM detection WHERE video_id = %s", (video_id,))
             cur.execute("DELETE FROM tracklet WHERE video_id = %s", (video_id,))
+            crops.clear_video_crops(video_id)
             cur.execute("UPDATE video SET status = 'running' WHERE id = %s", (video_id,))
             cur.execute(
                 """
@@ -146,11 +151,20 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
 
         det_model = detector.get_detector()
         det_model._load()
+        byte_tracker = tracker.ByteTrackTracker(
+            track_high_thresh=float(settings.get("track_high_thresh", 0.5)),
+            track_low_thresh=float(settings.get("track_low_thresh", 0.1)),
+            new_track_thresh=float(settings.get("new_track_thresh", 0.6)),
+            track_buffer=int(settings.get("track_buffer_frames", 10)),
+            match_thresh=float(settings.get("match_thresh", 0.8)),
+        )
+        min_tracklet_len = int(settings.get("min_tracklet_len", 2))
+
         _update_job(
             job_id,
             "detect_track",
             0.0,
-            f"Running RT-DETR on {det_model.device} (@ {sample_fps} fps, step={step})...",
+            f"Running RT-DETR + ByteTrack on {det_model.device} (@ {sample_fps} fps, step={step})...",
         )
         det_rows: list[tuple] = []
         frame_idx = 0
@@ -168,23 +182,29 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                 sampled_count += 1
                 ts = video["start_time"] + timedelta(seconds=frame_idx / fps)
                 dets = det_model.detect(frame_bgr)
-                for d in dets:
-                    if d.cls in det_classes and d.conf >= det_conf:
-                        det_rows.append(
-                            (
-                                video_id,
-                                None,
-                                frame_idx,
-                                ts,
-                                d.x1,
-                                d.y1,
-                                d.x2,
-                                d.y2,
-                                d.cls,
-                                d.conf,
-                                None,
-                            )
+                filtered = [d for d in dets if d.cls in det_classes and d.conf >= det_conf]
+                tracked = byte_tracker.update(filtered, frame_idx)
+                tracked_map = {
+                    (t.x1, t.y1, t.x2, t.y2, t.cls, t.conf): t.track_key
+                    for t in tracked
+                }
+                for d in filtered:
+                    tkey = tracked_map.get((d.x1, d.y1, d.x2, d.y2, d.cls, d.conf))
+                    det_rows.append(
+                        (
+                            video_id,
+                            None,
+                            frame_idx,
+                            ts,
+                            d.x1,
+                            d.y1,
+                            d.x2,
+                            d.y2,
+                            d.cls,
+                            d.conf,
+                            tkey,
                         )
+                    )
 
                 if sampled_count % 2 == 0 and total_frames > 0:
                     prog = min(0.95, frame_idx / total_frames)
@@ -197,6 +217,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
 
             frame_idx += 1
 
+        n_tracklets = 0
         with db.get_conn() as conn:
             with conn.cursor() as cur:
                 if det_rows:
@@ -210,6 +231,226 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                         """,
                         det_rows,
                     )
+                    cur.execute(
+                        """
+                        SELECT id, track_key, frame_idx, ts, det_class
+                        FROM detection
+                        WHERE video_id = %s AND track_key IS NOT NULL
+                        ORDER BY frame_idx ASC
+                        """,
+                        (video_id,),
+                    )
+                    by_key: dict[int, list[dict]] = {}
+                    for r in cur.fetchall():
+                        by_key.setdefault(r["track_key"], []).append(r)
+
+                    for tkey, trows in by_key.items():
+                        if len(trows) < min_tracklet_len:
+                            continue
+                        n_tracklets += 1
+                        det_class = Counter(r["det_class"] for r in trows).most_common(1)[0][0]
+                        subject_type = "person" if det_class == "person" else "vehicle"
+                        cur.execute(
+                            """
+                            INSERT INTO tracklet (
+                                case_id, camera_id, video_id, track_key,
+                                subject_type, det_class, first_frame, last_frame,
+                                first_seen, last_seen, n_detections, status
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                            RETURNING id
+                            """,
+                            (
+                                video["case_id"],
+                                video["camera_id"],
+                                video_id,
+                                tkey,
+                                subject_type,
+                                det_class,
+                                trows[0]["frame_idx"],
+                                trows[-1]["frame_idx"],
+                                trows[0]["ts"],
+                                trows[-1]["ts"],
+                                len(trows),
+                            ),
+                        )
+                        tracklet_id = cur.fetchone()["id"]
+                        det_ids = [r["id"] for r in trows]
+                        cur.execute(
+                            "UPDATE detection SET tracklet_id = %s WHERE id = ANY(%s)",
+                            (tracklet_id, det_ids),
+                        )
+            conn.commit()
+
+        # Stage 2: select_crops ------------------------------------------------
+        n_crops = 0
+        if n_tracklets > 0:
+            _update_job(
+                job_id,
+                "select_crops",
+                0.0,
+                f"Scoring and selecting best crops for {n_tracklets} tracklets...",
+            )
+            crops_per_tracklet = int(settings.get("crops_per_tracklet", 3))
+            crop_min_conf = float(settings.get("crop_min_conf", 0.5))
+            edge_margin = float(settings.get("edge_margin_px", 4))
+            crop_padding = float(settings.get("crop_padding", 0.08))
+            p_raw = settings.get("min_crop_px_person", [48, 96])
+            v_raw = settings.get("min_crop_px_vehicle", [64, 64])
+            min_person = (float(p_raw[0]), float(p_raw[1]))
+            min_vehicle = (float(v_raw[0]), float(v_raw[1]))
+            frame_w = int(video["width"] or cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            frame_h = int(video["height"] or cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, subject_type FROM tracklet WHERE video_id = %s",
+                        (video_id,),
+                    )
+                    tracklets_list = cur.fetchall()
+                    cur.execute(
+                        """
+                        SELECT id, tracklet_id, frame_idx, x1, y1, x2, y2, det_conf
+                        FROM detection
+                        WHERE video_id = %s AND tracklet_id IS NOT NULL
+                        ORDER BY frame_idx ASC
+                        """,
+                        (video_id,),
+                    )
+                    dets_by_tracklet: dict[UUID, list[dict]] = {}
+                    for drow in cur.fetchall():
+                        dets_by_tracklet.setdefault(drow["tracklet_id"], []).append(drow)
+
+            # Quality gate per tracklet
+            candidates_by_tracklet: dict[UUID, list[dict]] = {}
+            needed_frames: set[int] = set()
+            failed_tracklets: list[UUID] = []
+
+            for tr in tracklets_list:
+                tid = tr["id"]
+                stype = tr["subject_type"]
+                min_w, min_h = min_person if stype == "person" else min_vehicle
+                tdets = dets_by_tracklet.get(tid, [])
+                passing = [
+                    d
+                    for d in tdets
+                    if crops._passes_gate(d, frame_w, frame_h, min_w, min_h, edge_margin, crop_min_conf, relax=False)
+                ]
+                if not passing:
+                    passing = [
+                        d
+                        for d in tdets
+                        if crops._passes_gate(d, frame_w, frame_h, min_w, min_h, edge_margin, crop_min_conf, relax=True)
+                    ]
+                if not passing:
+                    failed_tracklets.append(tid)
+                    continue
+                candidates_by_tracklet[tid] = passing
+                for d in passing:
+                    needed_frames.add(int(d["frame_idx"]))
+
+            # Score passing detections in one frame-ordered pass
+            dets_by_frame: dict[int, list[tuple[UUID, str, dict]]] = {}
+            stype_map = {tr["id"]: tr["subject_type"] for tr in tracklets_list}
+            for tid, tdets in candidates_by_tracklet.items():
+                for d in tdets:
+                    dets_by_frame.setdefault(int(d["frame_idx"]), []).append((tid, stype_map[tid], d))
+
+            scored_by_tracklet: dict[UUID, list[dict]] = {}
+            sorted_frames = sorted(needed_frames)
+            for idx_f, fidx in enumerate(sorted_frames):
+                if cancel_ev.is_set():
+                    raise _CancelledError()
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                ok_f, frame_bgr = cap.read()
+                if not ok_f or frame_bgr is None:
+                    continue
+                for tid, stype, d in dets_by_frame.get(fidx, []):
+                    q, sharp, area_px = crops.score_detection_crop(frame_bgr, d, stype)
+                    scored_by_tracklet.setdefault(tid, []).append(
+                        {
+                            "det": d,
+                            "quality": q,
+                            "sharpness": sharp,
+                            "area_px": area_px,
+                        }
+                    )
+                if (idx_f + 1) % 10 == 0 and sorted_frames:
+                    _update_job(
+                        job_id,
+                        "select_crops",
+                        min(0.85, (idx_f + 1) / len(sorted_frames)),
+                        f"Scored {idx_f + 1}/{len(sorted_frames)} candidate frames...",
+                    )
+
+            # Pick top-k per tracklet and write JPEGs
+            selected_by_frame: dict[int, list[tuple[UUID, int, dict]]] = {}
+            crop_db_rows: list[tuple] = []
+            tracklet_quality_updates: list[tuple] = []
+
+            for tid, slist in scored_by_tracklet.items():
+                slist.sort(key=lambda item: item["quality"], reverse=True)
+                top_k = slist[:crops_per_tracklet]
+                if not top_k:
+                    failed_tracklets.append(tid)
+                    continue
+                tracklet_quality_updates.append((top_k[0]["quality"], tid))
+                for rank, item in enumerate(top_k, start=1):
+                    d = item["det"]
+                    rel_path = f"crops/{video_id}/{tid}_{rank}.jpg"
+                    selected_by_frame.setdefault(int(d["frame_idx"]), []).append((tid, rank, d))
+                    crop_db_rows.append(
+                        (
+                            tid,
+                            d["id"],
+                            rank,
+                            rel_path,
+                            item["sharpness"],
+                            item["area_px"],
+                            item["quality"],
+                        )
+                    )
+                    n_crops += 1
+
+            for fidx in sorted(selected_by_frame):
+                if cancel_ev.is_set():
+                    raise _CancelledError()
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                ok_f, frame_bgr = cap.read()
+                if not ok_f or frame_bgr is None:
+                    continue
+                for tid, rank, d in selected_by_frame[fidx]:
+                    out_path = config.DATA_DIR / "crops" / str(video_id) / f"{tid}_{rank}.jpg"
+                    crops.save_padded_crop(frame_bgr, d, out_path, crop_padding)
+
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    if crop_db_rows:
+                        cur.executemany(
+                            """
+                            INSERT INTO tracklet_crop (
+                                tracklet_id, detection_id, rank, crop_path,
+                                sharpness, area_px, quality
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            crop_db_rows,
+                        )
+                    if tracklet_quality_updates:
+                        cur.executemany(
+                            "UPDATE tracklet SET quality = %s WHERE id = %s",
+                            tracklet_quality_updates,
+                        )
+                    if failed_tracklets:
+                        cur.execute(
+                            "UPDATE tracklet SET status = 'failed' WHERE id = ANY(%s)",
+                            (failed_tracklets,),
+                        )
+                conn.commit()
+
+        with db.get_conn() as conn:
+            with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE video SET status = 'done', sample_fps_used = %s WHERE id = %s",
                     (sample_fps, video_id),
@@ -220,7 +461,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
             job_id,
             "done",
             1.0,
-            f"Done ({det_model.device}): {len(det_rows)} detections across {sampled_count} sampled frames (@ {sample_fps} fps).",
+            f"Done ({det_model.device}): {len(det_rows)} detections, {n_tracklets} tracklets, {n_crops} crops saved (@ {sample_fps} fps).",
             finished=True,
         )
     except _CancelledError:
