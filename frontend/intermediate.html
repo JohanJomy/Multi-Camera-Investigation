@@ -38,6 +38,7 @@
             <option value="rtdetr">RT-DETR (Object Detection)</option>
             <option value="bytetrack">ByteTrack (Tracklets)</option>
             <option value="crops">Crop Selection (Best Crops)</option>
+            <option value="vlm">VLM (Attributes)</option>
           </select>
         </div>
         <div id="viewerMsg" class="msg-info" hidden></div>
@@ -141,7 +142,7 @@
     }
 
     function visibleDets() {
-      if (stageSelect.value === "bytetrack") {
+      if (stageSelect.value === "bytetrack" || stageSelect.value === "vlm") {
         return currentDets.filter((d) => d.tracklet_id !== null && d.tracklet_id !== undefined);
       }
       if (stageSelect.value === "crops") {
@@ -264,7 +265,7 @@
       const scaleX = dispW / imgW;
       const scaleY = dispH / imgH;
       const stage = stageSelect.value;
-      const useTrackColor = stage === "bytetrack" || stage === "crops";
+      const useTrackColor = stage === "bytetrack" || stage === "crops" || stage === "vlm";
       const dets = visibleDets();
       drawnBoxes = [];
 
@@ -309,6 +310,31 @@
         const d = data.detection;
         const t = data.tracklet;
         const cropsList = data.crops || [];
+        const attrsList = data.attributes || [];
+
+        const attrsHtml = attrsList.length
+          ? `
+            <div style="margin-top:10px;">
+              <strong>VLM Attributes (${escapeHtml(t?.vlm_model || attrsList[0].model_version || "")}):</strong>
+              ${t?.caption ? `<p style="margin:4px 0 8px;"><em>"${escapeHtml(t.caption)}"</em></p>` : ""}
+              <table>
+                <thead>
+                  <tr><th>Attribute</th><th>Value</th><th>Confidence</th></tr>
+                </thead>
+                <tbody>
+                  ${attrsList.map((a) => `
+                    <tr>
+                      <td><code>${escapeHtml(a.key)}</code></td>
+                      <td><strong>${escapeHtml(a.value)}</strong></td>
+                      <td>${(Number(a.confidence) * 100).toFixed(0)}%</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          `
+          : "";
+
         const cropsHtml = cropsList.length
           ? `
             <div style="margin-top:10px;">
@@ -335,6 +361,7 @@
             <p>Subject Type: <strong>${escapeHtml(t.subject_type)}</strong> | Dominant Class: <strong>${escapeHtml(t.det_class)}</strong> | Best Quality: <strong>${Number(t.quality).toFixed(3)}</strong> | Status: <span class="badge">${escapeHtml(t.status)}</span></p>
             <p>Frames: ${t.first_frame} &ndash; ${t.last_frame} (${t.n_detections} detections)</p>
             <p>Time Range: ${escapeHtml(formatTime(t.first_seen))} &ndash; ${escapeHtml(formatTime(t.last_seen))}</p>
+            ${attrsHtml}
             ${cropsHtml}
           `
           : '<p class="muted">No tracklet assigned (track shorter than min_tracklet_len or untracked).</p>';
@@ -352,14 +379,14 @@
       const stage = stageSelect.value;
       detCount.textContent = stage === "crops"
         ? `${dets.length} selected crop(s) in this frame`
-        : stage === "bytetrack"
+        : (stage === "bytetrack" || stage === "vlm")
           ? `${dets.length} tracked object(s)`
           : `${dets.length} object(s) detected`;
 
       if (dets.length === 0) {
         const emptyMsg = stage === "crops"
           ? "No selected best crops in this frame."
-          : stage === "bytetrack"
+          : (stage === "bytetrack" || stage === "vlm")
             ? "No tracklets in this frame."
             : "No objects detected in this frame.";
         detTableBody.innerHTML = `<tr><td colspan="5" class="muted">${emptyMsg}</td></tr>`;

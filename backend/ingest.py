@@ -9,12 +9,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 
 import auth
+import attributes
 import config
 import crops
 import db
 import detector
 import settings_svc
 import tracker
+import vlm
 
 router = APIRouter(prefix="/api", tags=["ingest"])
 
@@ -152,11 +154,11 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
         det_model = detector.get_detector()
         det_model._load()
         byte_tracker = tracker.ByteTrackTracker(
-            track_high_thresh=float(settings.get("track_high_thresh", 0.5)),
+            track_high_thresh=float(settings.get("track_high_thresh", 0.35)),
             track_low_thresh=float(settings.get("track_low_thresh", 0.1)),
-            new_track_thresh=float(settings.get("new_track_thresh", 0.6)),
+            new_track_thresh=float(settings.get("new_track_thresh", 0.4)),
             track_buffer=int(settings.get("track_buffer_frames", 10)),
-            match_thresh=float(settings.get("match_thresh", 0.8)),
+            match_thresh=float(settings.get("match_thresh", 0.9)),
         )
         min_tracklet_len = int(settings.get("min_tracklet_len", 2))
 
@@ -174,11 +176,13 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
             if cancel_ev.is_set():
                 raise _CancelledError()
 
-            ok, frame_bgr = cap.read()
-            if not ok:
-                break
-
             if frame_idx % step == 0:
+                if not cap.grab():
+                    break
+                ok, frame_bgr = cap.retrieve()
+                if not ok or frame_bgr is None:
+                    break
+
                 sampled_count += 1
                 ts = video["start_time"] + timedelta(seconds=frame_idx / fps)
                 dets = det_model.detect(frame_bgr)
@@ -214,6 +218,9 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                         prog,
                         f"[{det_model.device}] Frame {frame_idx}/{total_frames} (sampled {sampled_count}) — {len(det_rows)} detections",
                     )
+            else:
+                if not cap.grab():
+                    break
 
             frame_idx += 1
 
@@ -350,7 +357,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                 for d in passing:
                     needed_frames.add(int(d["frame_idx"]))
 
-            # Score passing detections in one frame-ordered pass
+            # Score passing detections in one sequential forward pass and keep top-k crop patches in memory
             dets_by_frame: dict[int, list[tuple[UUID, str, dict]]] = {}
             stype_map = {tr["id"]: tr["subject_type"] for tr in tracklets_list}
             for tid, tdets in candidates_by_tracklet.items():
@@ -358,34 +365,47 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                     dets_by_frame.setdefault(int(d["frame_idx"]), []).append((tid, stype_map[tid], d))
 
             scored_by_tracklet: dict[UUID, list[dict]] = {}
-            sorted_frames = sorted(needed_frames)
-            for idx_f, fidx in enumerate(sorted_frames):
-                if cancel_ev.is_set():
-                    raise _CancelledError()
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
-                ok_f, frame_bgr = cap.read()
-                if not ok_f or frame_bgr is None:
-                    continue
-                for tid, stype, d in dets_by_frame.get(fidx, []):
-                    q, sharp, area_px = crops.score_detection_crop(frame_bgr, d, stype)
-                    scored_by_tracklet.setdefault(tid, []).append(
-                        {
-                            "det": d,
-                            "quality": q,
-                            "sharpness": sharp,
-                            "area_px": area_px,
-                        }
-                    )
-                if (idx_f + 1) % 10 == 0 and sorted_frames:
-                    _update_job(
-                        job_id,
-                        "select_crops",
-                        min(0.85, (idx_f + 1) / len(sorted_frames)),
-                        f"Scored {idx_f + 1}/{len(sorted_frames)} candidate frames...",
-                    )
+            if needed_frames:
+                max_needed = max(needed_frames)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                cur_idx = 0
+                scored_frames = 0
+                total_needed = len(needed_frames)
+                while cur_idx <= max_needed:
+                    if cancel_ev.is_set():
+                        raise _CancelledError()
+                    if cur_idx in needed_frames:
+                        if not cap.grab():
+                            break
+                        ok_f, frame_bgr = cap.retrieve()
+                        if not ok_f or frame_bgr is None:
+                            break
+                        scored_frames += 1
+                        for tid, stype, d in dets_by_frame.get(cur_idx, []):
+                            q, sharp, area_px = crops.score_detection_crop(frame_bgr, d, stype)
+                            crop_patch = crops.extract_padded_crop(frame_bgr, d, crop_padding)
+                            scored_by_tracklet.setdefault(tid, []).append(
+                                {
+                                    "det": d,
+                                    "quality": q,
+                                    "sharpness": sharp,
+                                    "area_px": area_px,
+                                    "patch": crop_patch,
+                                }
+                            )
+                        if scored_frames % 10 == 0 and total_needed:
+                            _update_job(
+                                job_id,
+                                "select_crops",
+                                min(0.85, scored_frames / float(total_needed)),
+                                f"Scored {scored_frames}/{total_needed} candidate frames...",
+                            )
+                    else:
+                        if not cap.grab():
+                            break
+                    cur_idx += 1
 
-            # Pick top-k per tracklet and write JPEGs
-            selected_by_frame: dict[int, list[tuple[UUID, int, dict]]] = {}
+            # Pick top-k per tracklet and write compressed JPEGs without a second video pass
             crop_db_rows: list[tuple] = []
             tracklet_quality_updates: list[tuple] = []
 
@@ -399,7 +419,8 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                 for rank, item in enumerate(top_k, start=1):
                     d = item["det"]
                     rel_path = f"crops/{video_id}/{tid}_{rank}.jpg"
-                    selected_by_frame.setdefault(int(d["frame_idx"]), []).append((tid, rank, d))
+                    out_path = config.DATA_DIR / rel_path
+                    crops.save_crop_image(item["patch"], out_path)
                     crop_db_rows.append(
                         (
                             tid,
@@ -412,17 +433,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                         )
                     )
                     n_crops += 1
-
-            for fidx in sorted(selected_by_frame):
-                if cancel_ev.is_set():
-                    raise _CancelledError()
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
-                ok_f, frame_bgr = cap.read()
-                if not ok_f or frame_bgr is None:
-                    continue
-                for tid, rank, d in selected_by_frame[fidx]:
-                    out_path = config.DATA_DIR / "crops" / str(video_id) / f"{tid}_{rank}.jpg"
-                    crops.save_padded_crop(frame_bgr, d, out_path, crop_padding)
+                slist.clear()
 
             with db.get_conn() as conn:
                 with conn.cursor() as cur:
@@ -449,6 +460,113 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                         )
                 conn.commit()
 
+        # Stage 3: vlm_tag -----------------------------------------------------
+        n_tagged = 0
+        n_vlm_failed = 0
+        if n_crops > 0:
+            enable_soft_biometrics = bool(settings.get("enable_soft_biometrics", False))
+            vlm_client = vlm.get_vlm_client()
+            _update_job(
+                job_id,
+                "vlm_tag",
+                0.0,
+                f"Extracting attributes with {vlm_client.model_version}...",
+            )
+
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, subject_type, det_class
+                        FROM tracklet
+                        WHERE video_id = %s AND status = 'pending'
+                        ORDER BY first_frame ASC
+                        """,
+                        (video_id,),
+                    )
+                    pending_tracklets = cur.fetchall()
+                    cur.execute(
+                        """
+                        SELECT tc.tracklet_id, tc.rank, tc.crop_path
+                        FROM tracklet_crop tc
+                        JOIN tracklet t ON t.id = tc.tracklet_id
+                        WHERE t.video_id = %s
+                        ORDER BY tc.tracklet_id, tc.rank ASC
+                        """,
+                        (video_id,),
+                    )
+                    crops_by_tracklet: dict[UUID, list[dict]] = {}
+                    for crow in cur.fetchall():
+                        crops_by_tracklet.setdefault(crow["tracklet_id"], []).append(crow)
+
+            total_tr = len(pending_tracklets)
+            for idx_t, tr in enumerate(pending_tracklets, start=1):
+                if cancel_ev.is_set():
+                    raise _CancelledError()
+
+                tid = tr["id"]
+                tc_list = crops_by_tracklet.get(tid, [])
+                crop_outputs: list[dict] = []
+                for tc in tc_list:
+                    cpath = config.DATA_DIR / tc["crop_path"]
+                    if not cpath.is_file():
+                        continue
+                    try:
+                        img_bytes = cpath.read_bytes()
+                        parsed = vlm_client.extract(
+                            img_bytes,
+                            tr["subject_type"],
+                            tr["det_class"],
+                            enable_soft_biometrics=enable_soft_biometrics,
+                        )
+                        crop_outputs.append(parsed)
+                    except Exception as exc:
+                        print(f"[vlm_tag] crop {tc['crop_path']} failed: {exc}")
+
+                with db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        if not crop_outputs:
+                            n_vlm_failed += 1
+                            cur.execute(
+                                "UPDATE tracklet SET status = 'failed' WHERE id = %s",
+                                (tid,),
+                            )
+                        else:
+                            attr_rows, caption = attributes.vote_attributes(
+                                crop_outputs,
+                                tr["subject_type"],
+                                enable_soft_biometrics=enable_soft_biometrics,
+                            )
+                            if attr_rows:
+                                cur.executemany(
+                                    """
+                                    INSERT INTO attribute (tracklet_id, key, value, confidence, model_version)
+                                    VALUES (%s, %s, %s, %s, %s)
+                                    """,
+                                    [
+                                        (tid, k, v, conf, vlm_client.model_version)
+                                        for k, v, conf in attr_rows
+                                    ],
+                                )
+                            cur.execute(
+                                """
+                                UPDATE tracklet
+                                SET caption = %s, vlm_model = %s, status = 'tagged'
+                                WHERE id = %s
+                                """,
+                                (caption, vlm_client.model_version, tid),
+                            )
+                            n_tagged += 1
+                    conn.commit()
+
+                if total_tr > 0:
+                    _update_job(
+                        job_id,
+                        "vlm_tag",
+                        idx_t / float(total_tr),
+                        f"VLM tagged {idx_t}/{total_tr} tracklets ({n_tagged} tagged, {n_vlm_failed} failed)...",
+                    )
+
         with db.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -461,7 +579,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
             job_id,
             "done",
             1.0,
-            f"Done ({det_model.device}): {len(det_rows)} detections, {n_tracklets} tracklets, {n_crops} crops saved (@ {sample_fps} fps).",
+            f"Done ({det_model.device}): {len(det_rows)} detections, {n_tracklets} tracklets, {n_crops} crops, {n_tagged} VLM-tagged (@ {sample_fps} fps).",
             finished=True,
         )
     except _CancelledError:

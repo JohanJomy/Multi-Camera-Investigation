@@ -439,3 +439,22 @@ th {
   background: #eff6ff;
 }
 
+.slider-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.slider-wrap input[type="range"] {
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+
+.slider-val {
+  min-width: 48px;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+

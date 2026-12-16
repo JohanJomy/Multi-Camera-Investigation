@@ -57,12 +57,11 @@ def score_detection_crop(frame_bgr: np.ndarray, det: dict, subject_type: str) ->
     return quality, sharpness, area_px
 
 
-def save_padded_crop(
+def extract_padded_crop(
     frame_bgr: np.ndarray,
     det: dict,
-    out_path: Path,
     crop_padding: float,
-) -> None:
+) -> np.ndarray:
     h_img, w_img = frame_bgr.shape[:2]
     x1, y1, x2, y2 = float(det["x1"]), float(det["y1"]), float(det["x2"]), float(det["y2"])
     w = x2 - x1
@@ -75,9 +74,22 @@ def save_padded_crop(
     ix2 = min(w_img, int(round(x2 + px)))
     iy2 = min(h_img, int(round(y2 + py)))
 
+    return frame_bgr[iy1:iy2, ix1:ix2]
+
+
+def save_crop_image(crop_bgr: np.ndarray, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    crop = frame_bgr[iy1:iy2, ix1:ix2]
-    cv2.imwrite(str(out_path), crop)
+    cv2.imwrite(str(out_path), crop_bgr)
+
+
+def save_padded_crop(
+    frame_bgr: np.ndarray,
+    det: dict,
+    out_path: Path,
+    crop_padding: float,
+) -> None:
+    crop = extract_padded_crop(frame_bgr, det, crop_padding)
+    save_crop_image(crop, out_path)
 
 
 def clear_video_crops(video_id: UUID) -> None:

@@ -78,7 +78,15 @@
                 const val = values[key] !== undefined ? values[key] : meta.default;
                 let inputHtml = "";
                 if (meta.type === "number") {
-                  inputHtml = `<input type="number" id="setting-${escapeHtml(key)}" value="${escapeHtml(val)}" min="${meta.min ?? ""}" max="${meta.max ?? ""}" step="${meta.step ?? "any"}" required>`;
+                  inputHtml = `
+                    <div class="slider-wrap">
+                      <input type="range" class="setting-slider" data-key="${escapeHtml(key)}" id="setting-${escapeHtml(key)}" value="${escapeHtml(val)}" min="${meta.min ?? 0}" max="${meta.max ?? 1}" step="${meta.step ?? 0.05}">
+                      <span class="slider-val" id="setting-val-${escapeHtml(key)}">${escapeHtml(val)}</span>
+                    </div>
+                  `;
+                } else if (meta.type === "bool") {
+                  const checked = val ? "checked" : "";
+                  inputHtml = `<label class="checkbox-item" style="padding:6px 0;"><input type="checkbox" id="setting-${escapeHtml(key)}" ${checked}> Enabled</label>`;
                 } else if (meta.type === "multiselect") {
                   const selected = new Set(Array.isArray(val) ? val : []);
                   const boxes = (meta.options || [])
@@ -118,6 +126,13 @@
           })
           .join("");
 
+        for (const slider of document.querySelectorAll(".setting-slider")) {
+          slider.addEventListener("input", () => {
+            const valEl = document.getElementById(`setting-val-${slider.dataset.key}`);
+            if (valEl) valEl.textContent = slider.value;
+          });
+        }
+
         for (const btn of document.querySelectorAll(".reset-btn")) {
           btn.addEventListener("click", () => {
             const k = btn.dataset.key;
@@ -132,6 +147,16 @@
             }
             const input = document.getElementById(`setting-${k}`);
             if (!input) return;
+            if (meta.type === "bool") {
+              input.checked = Boolean(meta.default);
+              return;
+            }
+            if (meta.type === "number") {
+              input.value = meta.default;
+              const valEl = document.getElementById(`setting-val-${k}`);
+              if (valEl) valEl.textContent = meta.default;
+              return;
+            }
             input.value = Array.isArray(meta.default) ? meta.default.join(", ") : meta.default;
           });
         }
@@ -160,6 +185,8 @@
         if (!input) continue;
         if (meta.type === "number") {
           payload[key] = parseFloat(input.value);
+        } else if (meta.type === "bool") {
+          payload[key] = Boolean(input.checked);
         } else if (meta.type === "list") {
           payload[key] = input.value
             .split(",")

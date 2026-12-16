@@ -40,7 +40,8 @@ class RtDetrDetector(Detector):
 
     def detect(self, frame_bgr: np.ndarray) -> list[Det]:
         model = self._load()
-        results = model.predict(frame_bgr, device=self.device, verbose=False)
+        use_half = self.device.startswith("cuda")
+        results = model.predict(frame_bgr, device=self.device, half=use_half, verbose=False)
         if not results:
             return []
 

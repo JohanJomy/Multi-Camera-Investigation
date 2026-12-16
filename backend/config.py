@@ -3,7 +3,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
+load_dotenv(ROOT_DIR / ".env", override=True)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/camsearch")
 DATA_DIR = Path(os.getenv("DATA_DIR", str(ROOT_DIR / "data")))
@@ -16,4 +16,8 @@ SESSION_SECRET = os.getenv("SESSION_SECRET", "change-me")
 APP_TZ = os.getenv("APP_TZ", "Asia/Kolkata")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "512"))
 DETECTOR_WEIGHTS = os.getenv("DETECTOR_WEIGHTS", "rtdetr-l.pt")
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "0")
+VLM_MODEL = os.getenv("VLM_MODEL", "qwen2.5vl:3b")
 

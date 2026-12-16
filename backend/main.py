@@ -291,12 +291,16 @@ def update_camera(camera_id: UUID, body: CameraUpdate, user: str = Depends(auth.
 def delete_camera(camera_id: UUID, user: str = Depends(auth.require_user)):
     with db.get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT id FROM video WHERE camera_id = %s", (camera_id,))
+            video_ids = [r["id"] for r in cur.fetchall()]
             cur.execute("DELETE FROM camera WHERE id = %s RETURNING id", (camera_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Camera not found")
             db.write_audit(cur, user, "camera_delete", "camera", camera_id)
         conn.commit()
+    for vid in video_ids:
+        crops.clear_video_crops(vid)
     return {"ok": True}
 
 
@@ -470,6 +474,7 @@ def get_detection_detail(detection_id: int, user: str = Depends(auth.require_use
 
             tracklet = None
             crops_list = []
+            attrs_list = []
             if det["tracklet_id"]:
                 cur.execute("SELECT * FROM tracklet WHERE id = %s", (det["tracklet_id"],))
                 tracklet = cur.fetchone()
@@ -483,7 +488,22 @@ def get_detection_detail(detection_id: int, user: str = Depends(auth.require_use
                     (det["tracklet_id"],),
                 )
                 crops_list = cur.fetchall()
-            return {"detection": det, "tracklet": tracklet, "crops": crops_list}
+                cur.execute(
+                    """
+                    SELECT key, value, confidence, model_version
+                    FROM attribute
+                    WHERE tracklet_id = %s
+                    ORDER BY id ASC
+                    """,
+                    (det["tracklet_id"],),
+                )
+                attrs_list = cur.fetchall()
+            return {
+                "detection": det,
+                "tracklet": tracklet,
+                "crops": crops_list,
+                "attributes": attrs_list,
+            }
 
 
 @app.get("/media/{relative_path:path}")
