@@ -29,8 +29,8 @@ for _a, _b in _COLOUR_NEIGHBOUR_PAIRS:
     COLOUR_NEIGHBOURS[_b].add(_a)
 
 PERSON_ACCESSORIES = [
-    "backpack", "shoulder_bag", "cap_hat", "helmet",
-    "glasses", "mask", "umbrella", "scarf_dupatta",
+    "backpack", "shoulder_bag", "handbag", "luggage", "id_lanyard",
+    "cap_hat", "helmet", "glasses", "mask", "umbrella", "scarf_dupatta",
 ]
 
 PERSON_ENUMS: dict[str, list[str]] = {
@@ -44,7 +44,11 @@ PERSON_ENUMS: dict[str, list[str]] = {
         "salwar_churidar", "leggings", "other", "unknown",
     ],
     "lower_clothing_colour": COLOUR_PALETTE,
+    "clothing_pattern": ["solid", "striped", "checked", "printed", "unknown"],
+    "footwear_type": ["shoes", "sandals", "barefoot", "unknown"],
+    "activity": ["walking", "standing", "running", "sitting", "riding", "unknown"],
     "hair": ["short", "long", "bald", "covered", "unknown"],
+    "facial_hair": ["none", "beard", "moustache", "stubble", "unknown"],
 }
 
 SOFT_BIOMETRIC_ENUMS: dict[str, list[str]] = {
@@ -57,10 +61,14 @@ VEHICLE_ENUMS: dict[str, list[str]] = {
         "hatchback", "sedan", "suv", "van", "bus", "truck",
         "motorcycle", "scooter", "auto_rickshaw", "bicycle", "other", "unknown",
     ],
+    "vehicle_role": [
+        "private", "taxi_cab", "delivery", "goods_carrier", "school_bus", "emergency", "unknown",
+    ],
     "colour": COLOUR_PALETTE,
     "view": [
         "front", "rear", "side", "front_three_quarter", "rear_three_quarter", "unknown",
     ],
+    "rider_helmet": ["true", "false", "unknown"],
 }
 
 
@@ -89,6 +97,7 @@ def build_vlm_json_schema(subject_type: str, enable_soft_biometrics: bool = Fals
         k: {"type": "string", "enum": v}
         for k, v in VEHICLE_ENUMS.items()
     }
+    props["headlights_on"] = {"type": "boolean"}
     props["plate_visible"] = {"type": "boolean"}
     props["plate_number"] = {"type": "string"}
     props["distinguishing_marks"] = {"type": "string"}
@@ -96,7 +105,10 @@ def build_vlm_json_schema(subject_type: str, enable_soft_biometrics: bool = Fals
     return {
         "type": "object",
         "properties": props,
-        "required": ["vehicle_type", "colour", "view", "plate_visible", "plate_number", "caption"],
+        "required": [
+            "vehicle_type", "vehicle_role", "colour", "view",
+            "headlights_on", "rider_helmet", "plate_visible", "plate_number", "caption",
+        ],
         "additionalProperties": False,
     }
 
@@ -134,7 +146,17 @@ def validate_vlm_output(
 
     for key, allowed in VEHICLE_ENUMS.items():
         val = raw.get(key, "unknown")
+        if isinstance(val, bool) and key == "rider_helmet":
+            val = "true" if val else "false"
         cleaned[key] = val if isinstance(val, str) and val in allowed else "unknown"
+
+    hl = raw.get("headlights_on")
+    if isinstance(hl, bool):
+        cleaned["headlights_on"] = hl
+    elif isinstance(hl, str) and hl.lower() in ("true", "false"):
+        cleaned["headlights_on"] = hl.lower() == "true"
+    else:
+        cleaned["headlights_on"] = False
 
     pv = raw.get("plate_visible")
     if isinstance(pv, bool):

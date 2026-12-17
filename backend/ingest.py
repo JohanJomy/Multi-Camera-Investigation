@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import UUID
 
 import cv2
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg.types.json import Jsonb
 
@@ -14,6 +15,7 @@ import config
 import crops
 import db
 import detector
+import embedder
 import settings_svc
 import tracker
 import vlm
@@ -567,6 +569,83 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
                         f"VLM tagged {idx_t}/{total_tr} tracklets ({n_tagged} tagged, {n_vlm_failed} failed)...",
                     )
 
+        # Stage 4: embed -------------------------------------------------------
+        n_embedded = 0
+        if n_tagged > 0:
+            if hasattr(det_model, "release_cache"):
+                det_model.release_cache()
+            embed_model = embedder.get_embedder()
+            _update_job(
+                job_id,
+                "embed",
+                0.0,
+                f"Loading {embed_model.model_version}...",
+            )
+            with db.get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id FROM tracklet
+                        WHERE video_id = %s AND status = 'tagged'
+                        ORDER BY first_frame ASC
+                        """,
+                        (video_id,),
+                    )
+                    tagged_tracklets = cur.fetchall()
+                    cur.execute(
+                        """
+                        SELECT tc.tracklet_id, tc.crop_path
+                        FROM tracklet_crop tc
+                        JOIN tracklet t ON t.id = tc.tracklet_id
+                        WHERE t.video_id = %s AND t.status = 'tagged'
+                        ORDER BY tc.tracklet_id, tc.rank ASC
+                        """,
+                        (video_id,),
+                    )
+                    embed_crops: dict[UUID, list] = {}
+                    for crow in cur.fetchall():
+                        cpath = config.DATA_DIR / crow["crop_path"]
+                        if cpath.is_file():
+                            embed_crops.setdefault(crow["tracklet_id"], []).append(cpath)
+
+            total_emb = len(tagged_tracklets)
+            for idx_e, tr in enumerate(tagged_tracklets, start=1):
+                if cancel_ev.is_set():
+                    raise _CancelledError()
+                tid = tr["id"]
+                paths = embed_crops.get(tid, [])
+                if not paths:
+                    continue
+                vecs = embed_model.image(paths)
+                if len(vecs) == 0:
+                    continue
+                mean_vec = vecs.mean(axis=0)
+                norm = float(np.linalg.norm(mean_vec))
+                if norm > 0:
+                    mean_vec = mean_vec / norm
+                vec_literal = "[" + ",".join(f"{float(x):.7f}" for x in mean_vec) + "]"
+
+                with db.get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO embedding (tracklet_id, model_version, vec)
+                            VALUES (%s, %s, %s::vector)
+                            ON CONFLICT (tracklet_id, model_version)
+                            DO UPDATE SET vec = EXCLUDED.vec
+                            """,
+                            (tid, embed_model.model_version, vec_literal),
+                        )
+                    conn.commit()
+                n_embedded += 1
+                if idx_e % 5 == 0 or idx_e == total_emb:
+                    _update_job(
+                        job_id,
+                        "embed",
+                        idx_e / float(total_emb),
+                        f"Embedded {idx_e}/{total_emb} tracklets ({embed_model.model_version})...",
+                    )
+
         with db.get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -579,7 +658,7 @@ def _run_job(job_id: UUID, video_id: UUID) -> None:
             job_id,
             "done",
             1.0,
-            f"Done ({det_model.device}): {len(det_rows)} detections, {n_tracklets} tracklets, {n_crops} crops, {n_tagged} VLM-tagged (@ {sample_fps} fps).",
+            f"Done ({det_model.device}): {len(det_rows)} detections, {n_tracklets} tracklets, {n_crops} crops, {n_tagged} VLM-tagged, {n_embedded} embedded (@ {sample_fps} fps).",
             finished=True,
         )
     except _CancelledError:

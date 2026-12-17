@@ -21,7 +21,7 @@ def vote_attributes(
         if enable_soft_biometrics:
             scalar_keys.extend(vocab.SOFT_BIOMETRIC_ENUMS.keys())
     else:
-        scalar_keys = list(vocab.VEHICLE_ENUMS.keys()) + ["plate_visible", "plate_number"]
+        scalar_keys = list(vocab.VEHICLE_ENUMS.keys()) + ["headlights_on", "plate_visible", "plate_number"]
 
     for key in scalar_keys:
         vals: list[str] = []

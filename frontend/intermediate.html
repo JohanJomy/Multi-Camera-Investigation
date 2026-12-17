@@ -355,11 +355,16 @@
           `
           : "";
 
+        const embModel = data.embedding_model;
+        const embText = embModel
+          ? `<code>${escapeHtml(embModel)}</code>`
+          : '<span class="muted">Not embedded</span>';
+
         const trackHtml = t
           ? `
             <p><strong>Tracklet #${escapeHtml(t.track_key)}</strong> (<code>${escapeHtml(t.id)}</code>)</p>
             <p>Subject Type: <strong>${escapeHtml(t.subject_type)}</strong> | Dominant Class: <strong>${escapeHtml(t.det_class)}</strong> | Best Quality: <strong>${Number(t.quality).toFixed(3)}</strong> | Status: <span class="badge">${escapeHtml(t.status)}</span></p>
-            <p>Frames: ${t.first_frame} &ndash; ${t.last_frame} (${t.n_detections} detections)</p>
+            <p>Frames: ${t.first_frame} &ndash; ${t.last_frame} (${t.n_detections} detections) | Embedding: ${embText}</p>
             <p>Time Range: ${escapeHtml(formatTime(t.first_seen))} &ndash; ${escapeHtml(formatTime(t.last_seen))}</p>
             ${attrsHtml}
             ${cropsHtml}

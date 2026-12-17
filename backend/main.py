@@ -475,6 +475,7 @@ def get_detection_detail(detection_id: int, user: str = Depends(auth.require_use
             tracklet = None
             crops_list = []
             attrs_list = []
+            embedding_model = None
             if det["tracklet_id"]:
                 cur.execute("SELECT * FROM tracklet WHERE id = %s", (det["tracklet_id"],))
                 tracklet = cur.fetchone()
@@ -498,11 +499,18 @@ def get_detection_detail(detection_id: int, user: str = Depends(auth.require_use
                     (det["tracklet_id"],),
                 )
                 attrs_list = cur.fetchall()
+                cur.execute(
+                    "SELECT model_version FROM embedding WHERE tracklet_id = %s LIMIT 1",
+                    (det["tracklet_id"],),
+                )
+                emb_row = cur.fetchone()
+                embedding_model = emb_row["model_version"] if emb_row else None
             return {
                 "detection": det,
                 "tracklet": tracklet,
                 "crops": crops_list,
                 "attributes": attrs_list,
+                "embedding_model": embedding_model,
             }
 
 

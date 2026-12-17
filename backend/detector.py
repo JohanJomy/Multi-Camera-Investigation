@@ -38,10 +38,14 @@ class RtDetrDetector(Detector):
             self._model = RTDETR(self.weights)
         return self._model
 
+    def release_cache(self) -> None:
+        if self.device.startswith("cuda"):
+            import torch
+            torch.cuda.empty_cache()
+
     def detect(self, frame_bgr: np.ndarray) -> list[Det]:
         model = self._load()
-        use_half = self.device.startswith("cuda")
-        results = model.predict(frame_bgr, device=self.device, half=use_half, verbose=False)
+        results = model.predict(frame_bgr, device=self.device, verbose=False)
         if not results:
             return []
 

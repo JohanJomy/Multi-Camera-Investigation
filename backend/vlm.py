@@ -65,7 +65,7 @@ class OllamaVlmClient(VlmClient):
             "stream": False,
             "format": fmt,
             "keep_alive": self.keep_alive,
-            "options": {"temperature": 0, "num_predict": 256, "num_ctx": 2048},
+            "options": {"temperature": 0, "num_predict": 320, "num_ctx": 2048},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt, "images": [img_b64]},
