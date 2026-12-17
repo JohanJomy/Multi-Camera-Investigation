@@ -4,6 +4,5 @@ backend/.venv/
 __pycache__/
 *.py[cod]
 data/
-SYSTEM_DESIGN.md
 *.pt
 
