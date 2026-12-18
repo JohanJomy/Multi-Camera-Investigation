@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Query — Multi-Camera Investigation</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="vendor/leaflet.css" />
+  <style>
+    .query-image-wrap {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: #111827;
+    }
+    .query-image-wrap img {
+      display: block;
+      max-width: 100%;
+      max-height: 420px;
+      height: auto;
+    }
+    .query-image-wrap svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .det-box {
+      cursor: pointer;
+      fill: rgba(59, 130, 246, 0.12);
+      stroke: #3b82f6;
+      stroke-width: 3;
+    }
+    .det-box.selected {
+      fill: rgba(16, 185, 129, 0.22);
+      stroke: #10b981;
+      stroke-width: 4;
+    }
+    .chip {
+      display: inline-block;
+      padding: 2px 8px;
+      margin: 2px 4px 2px 0;
+      border-radius: 999px;
+      font-size: 12px;
+      background: #e5e7eb;
+      color: #111827;
+    }
+    .chip.text-src {
+      background: #dbeafe;
+      color: #1e40af;
+    }
+    .chip.img-src {
+      background: #d1fae5;
+      color: #065f46;
+    }
+    .chip.match-exact {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .chip.match-family, .chip.match-partial {
+      background: #fef9c3;
+      color: #854d0e;
+    }
+    .chip.match-unknown {
+      background: #f3f4f6;
+      color: #4b5563;
+    }
+    .chip.match-mismatch {
+      background: #fee2e2;
+      color: #991b1b;
+    }
+    .thumb-sm {
+      width: 56px;
+      height: 56px;
+      object-fit: cover;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    .anchor-box {
+      margin-top: 12px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #f9fafb;
+    }
+    #anchorMap {
+      height: 240px;
+      margin-top: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <nav class="navbar" id="navbar"></nav>
+
+  <main class="container">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+      <div>
+        <h1 style="margin-bottom:2px;">Search Query</h1>
+        <p class="muted" id="caseHeader" style="margin:0;">Loading case...</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <form id="searchForm">
+        <div class="grid-2">
+          <div>
+            <div class="form-row">
+              <label for="queryText"><strong>Natural Language Query</strong> <span class="muted">(optional if image is provided)</span></label>
+              <textarea id="queryText" rows="4" placeholder="e.g. person wearing a black hoodie, black jeans, holding an umbrella or phone"></textarea>
+            </div>
+
+            <div class="form-row">
+              <label for="subjectType"><strong>Subject Type</strong></label>
+              <select id="subjectType">
+                <option value="">Auto (from text / detected box)</option>
+                <option value="person">Person</option>
+                <option value="vehicle">Vehicle</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <div class="form-row">
+              <label for="queryImageFile"><strong>Reference Image</strong> <span class="muted">(optional if text is provided)</span></label>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <input type="file" id="queryImageFile" accept="image/*" />
+                <button type="button" class="btn-secondary" id="clearImageBtn" style="display:none;">Clear</button>
+              </div>
+              <div id="detectStatus" class="muted" style="margin-top:6px;"></div>
+            </div>
+
+            <div id="imagePreviewArea" style="display:none;">
+              <div class="query-image-wrap" id="queryImageWrap">
+                <img id="queryImageEl" alt="Query preview" />
+                <svg id="queryBoxSvg"></svg>
+              </div>
+              <div id="boxHint" class="muted" style="margin-top:6px; font-size:12px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row" style="margin-top:8px;">
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input type="checkbox" id="useAnchorToggle" />
+            <strong>Add optional location &amp; time anchor</strong>
+          </label>
+        </div>
+
+        <div id="anchorBox" class="anchor-box" style="display:none;">
+          <div class="grid-2">
+            <div>
+              <div class="form-row">
+                <label for="anchorMode">Anchor Source</label>
+                <select id="anchorMode">
+                  <option value="camera">Registered Camera</option>
+                  <option value="point">Map Point (click map)</option>
+                </select>
+              </div>
+              <div class="form-row" id="anchorCameraRow">
+                <label for="anchorCameraId">Camera</label>
+                <select id="anchorCameraId"></select>
+              </div>
+              <div class="form-row" id="anchorCoordsRow" style="display:none;">
+                <label>Coordinates (click map)</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="number" step="any" id="anchorLat" placeholder="Lat" />
+                  <input type="number" step="any" id="anchorLon" placeholder="Lon" />
+                </div>
+              </div>
+              <div class="form-row">
+                <label for="anchorTime">Anchor Time (IST)</label>
+                <input type="datetime-local" id="anchorTime" />
+              </div>
+              <div class="form-row">
+                <label for="anchorDirection">Direction</label>
+                <select id="anchorDirection">
+                  <option value="both">Both (before or after)</option>
+                  <option value="after">After anchor time</option>
+                  <option value="before">Before anchor time</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <div id="anchorMap"></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-top:14px; display:flex; align-items:center; gap:12px;">
+          <button type="submit" id="searchBtn">Run Search</button>
+          <span id="searchStatus" class="muted"></span>
+        </div>
+        <div id="searchError" class="error-msg" style="margin-top:8px;"></div>
+      </form>
+    </div>
+
+    <div class="card" id="latestResultsCard" style="display:none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <h2 style="margin:0;">Candidate Results</h2>
+        <span id="latestMeta" class="muted"></span>
+      </div>
+      <div id="parsedChips" style="margin-bottom:10px;"></div>
+      <p class="muted" style="font-size:12px; margin-bottom:10px;">Decision-support only. Verify every candidate visually.</p>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Crop</th>
+              <th>Camera</th>
+              <th>Time (IST)</th>
+              <th>Type</th>
+              <th>Score</th>
+              <th>Sub-scores</th>
+              <th>Caption</th>
+            </tr>
+          </thead>
+          <tbody id="latestResultsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Past Searches</h2>
+      <div id="pastSearchesList" class="muted">Loading past searches...</div>
+    </div>
+  </main>
+
+  <script src="vendor/leaflet.js"></script>
+  <script src="common.js"></script>
+  <script>
+    const caseId = getQueryParam("case");
+    let detectedImageId = null;
+    let detectedBoxes = [];
+    let selectedBoxIdx = null;
+    let imgNaturalW = 0;
+    let imgNaturalH = 0;
+    let anchorMap = null;
+    let anchorMarker = null;
+    let caseCameras = [];
+
+    function renderBoxes() {
+      const svg = document.getElementById("queryBoxSvg");
+      if (!imgNaturalW || !imgNaturalH) {
+        svg.innerHTML = "";
+        return;
+      }
+      svg.setAttribute("viewBox", `0 0 ${imgNaturalW} ${imgNaturalH}`);
+      svg.innerHTML = detectedBoxes
+        .map((b) => {
+          const isSel = b.idx === selectedBoxIdx;
+          const w = Math.max(1, b.x2 - b.x1);
+          const h = Math.max(1, b.y2 - b.y1);
+          return `
+            <g data-idx="${b.idx}">
+              <rect class="det-box ${isSel ? "selected" : ""}" x="${b.x1}" y="${b.y1}" width="${w}" height="${h}" />
+              <rect x="${b.x1}" y="${Math.max(0, b.y1 - 22)}" width="130" height="22" fill="${isSel ? "#10b981" : "#3b82f6"}" />
+              <text x="${b.x1 + 5}" y="${Math.max(15, b.y1 - 6)}" fill="#ffffff" font-size="13" font-family="sans-serif">
+                #${b.idx + 1} ${escapeHtml(b.cls)} ${(b.conf * 100).toFixed(0)}%
+              </text>
+            </g>
+          `;
+        })
+        .join("");
+
+      svg.querySelectorAll("g[data-idx]").forEach((g) => {
+        g.addEventListener("click", () => {
+          const idx = Number(g.getAttribute("data-idx"));
+          selectedBoxIdx = idx;
+          const box = detectedBoxes.find((b) => b.idx === idx);
+          if (box && box.subject_type) {
+            document.getElementById("subjectType").value = box.subject_type;
+          }
+          renderBoxes();
+        });
+      });
+    }
+
+    async function handleImageSelected(file) {
+      const statusEl = document.getElementById("detectStatus");
+      const previewArea = document.getElementById("imagePreviewArea");
+      const clearBtn = document.getElementById("clearImageBtn");
+      const boxHint = document.getElementById("boxHint");
+
+      if (!file) return;
+      statusEl.textContent = "Detecting subjects in query image...";
+      const fd = new FormData();
+      fd.append("file", file);
+
+      try {
+        const res = await apiFetch("/api/queries/detect", { method: "POST", body: fd });
+        detectedImageId = res.image_id;
+        detectedBoxes = res.boxes || [];
+        imgNaturalW = res.width;
+        imgNaturalH = res.height;
+        selectedBoxIdx = detectedBoxes.length === 1 ? detectedBoxes[0].idx : null;
+
+        if (selectedBoxIdx !== null && detectedBoxes[0].subject_type) {
+          document.getElementById("subjectType").value = detectedBoxes[0].subject_type;
+        }
+
+        const imgEl = document.getElementById("queryImageEl");
+        imgEl.src = res.image_url;
+        previewArea.style.display = "block";
+        clearBtn.style.display = "inline-block";
+        renderBoxes();
+
+        if (detectedBoxes.length === 0) {
+          statusEl.textContent = "No objects detected — the whole image will be used.";
+          boxHint.textContent = "Select Subject Type (Person or Vehicle) on the left.";
+        } else if (detectedBoxes.length === 1) {
+          statusEl.textContent = "1 subject detected and selected.";
+          boxHint.textContent = "Click box to confirm or leave selected.";
+        } else {
+          statusEl.textContent = `${detectedBoxes.length} subjects detected.`;
+          boxHint.textContent = "Click a bounding box on the image to select the target subject (or leave unselected to use full image).";
+        }
+      } catch (err) {
+        statusEl.textContent = `Detection failed: ${err.message}`;
+      }
+    }
+
+    function clearImage() {
+      detectedImageId = null;
+      detectedBoxes = [];
+      selectedBoxIdx = null;
+      document.getElementById("queryImageFile").value = "";
+      document.getElementById("imagePreviewArea").style.display = "none";
+      document.getElementById("clearImageBtn").style.display = "none";
+      document.getElementById("detectStatus").textContent = "";
+      document.getElementById("boxHint").textContent = "";
+    }
+
+    function initAnchorMap() {
+      if (anchorMap) {
+        anchorMap.invalidateSize();
+        return;
+      }
+      const firstCam = caseCameras[0];
+      const center = firstCam ? [firstCam.lat, firstCam.lon] : [10.0, 76.3];
+      anchorMap = L.map("anchorMap").setView(center, 15);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: "&copy; OpenStreetMap contributors",
+      }).addTo(anchorMap);
+
+      caseCameras.forEach((c) => {
+        L.circleMarker([c.lat, c.lon], { radius: 6, color: "#1d4ed8" })
+          .bindTooltip(`#${c.label_no} ${c.name}`)
+          .addTo(anchorMap);
+      });
+
+      anchorMap.on("click", (e) => {
+        if (document.getElementById("anchorMode").value !== "point") return;
+        const { lat, lng } = e.latlng;
+        document.getElementById("anchorLat").value = lat.toFixed(6);
+        document.getElementById("anchorLon").value = lng.toFixed(6);
+        if (anchorMarker) anchorMap.removeLayer(anchorMarker);
+        anchorMarker = L.marker([lat, lng]).addTo(anchorMap);
+      });
+    }
+
+    async function showSearchResults(searchId) {
+      const [search, results] = await Promise.all([
+        apiFetch(`/api/searches/${searchId}`),
+        apiFetch(`/api/searches/${searchId}/results`),
+      ]);
+      const card = document.getElementById("latestResultsCard");
+      const meta = document.getElementById("latestMeta");
+      const chips = document.getElementById("parsedChips");
+      const tbody = document.getElementById("latestResultsBody");
+
+      card.style.display = "block";
+      const snap = search.settings_snapshot || {};
+      const pfReq = snap.prefilter_mode_requested;
+      const pfUsed = snap.prefilter_mode_used;
+      const pfNote = pfReq && pfUsed ? ` · prefilter: ${pfReq === pfUsed ? pfUsed : `${pfReq} → ${pfUsed}`}` : "";
+      meta.textContent = `${results.length} candidate(s) shown (from ${search.n_candidates || 0} after dedupe${pfNote})`;
+
+      const attrs = search.parsed_attributes || {};
+      const chipItems = Object.entries(attrs).map(([k, info]) => {
+        const val = Array.isArray(info.value) ? info.value.join(", ") : String(info.value);
+        const cls = info.source === "text" ? "chip text-src" : "chip img-src";
+        return `<span class="${cls}" title="Source: ${escapeHtml(info.source)}">${escapeHtml(k)}: <strong>${escapeHtml(val)}</strong></span>`;
+      });
+      chips.innerHTML = chipItems.length
+        ? `<strong>Parsed attributes:</strong> ${chipItems.join("")}`
+        : `<span class="muted">No structured attributes parsed (vector similarity only).</span>`;
+
+      if (!results.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="muted">No tagged candidates matched in this case.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = results
+        .map((r) => {
+          const thumb = r.thumbnail_path
+            ? `<img class="thumb-sm" src="/media/${escapeHtml(r.thumbnail_path)}" alt="crop" />`
+            : `<span class="muted">—</span>`;
+          const attrStr = r.s_attribute === null ? "—" : `${(r.s_attribute * 100).toFixed(0)}%`;
+          const rawCos = r.details && r.details.raw_cosine !== undefined ? ` (cos ${Number(r.details.raw_cosine).toFixed(3)})` : "";
+          const dupNote = r.duplicates > 0 ? `<div class="muted" style="font-size:11px;">+${r.duplicates} merged</div>` : "";
+          const am = (r.details && r.details.attribute_match) || {};
+          const amChips = Object.entries(am)
+            .map(([k, info]) => {
+              const cls = `chip match-${escapeHtml(info.status || "unknown")}`;
+              return `<span class="${cls}" title="Query: ${escapeHtml(String(info.query))} | Tracklet: ${escapeHtml(String(info.candidate))} (${escapeHtml(info.status)})">${escapeHtml(k)}: ${escapeHtml(String(info.candidate))}</span>`;
+            })
+            .join("");
+          return `
+            <tr>
+              <td><strong>#${r.rank}</strong>${dupNote}</td>
+              <td>${thumb}</td>
+              <td>#${r.camera_label_no} ${escapeHtml(r.camera_name)}</td>
+              <td>${escapeHtml(formatTime(r.first_seen))}</td>
+              <td>${escapeHtml(r.det_class)}</td>
+              <td><strong>${(r.score_total * 100).toFixed(1)}%</strong></td>
+              <td class="muted" style="font-size:12px;">
+                Emb ${(r.s_embedding * 100).toFixed(0)}%${rawCos} · Attr ${attrStr} · Qual ${(r.s_quality * 100).toFixed(0)}%
+                ${amChips ? `<div style="margin-top:4px;">${amChips}</div>` : ""}
+              </td>
+              <td>${escapeHtml(r.caption || "")}</td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    async function loadPastSearches() {
+      const container = document.getElementById("pastSearchesList");
+      const rows = await apiFetch(`/api/cases/${caseId}/searches`);
+      if (!rows.length) {
+        container.textContent = "No searches run for this case yet.";
+        return;
+      }
+      container.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Text Query</th>
+              <th>Image</th>
+              <th>Type</th>
+              <th>Results</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map((s) => `
+                <tr>
+                  <td>${escapeHtml(formatTime(s.created_at))}</td>
+                  <td>${escapeHtml(s.query_text || "—")}</td>
+                  <td>${s.query_image_path ? `<img class="thumb-sm" src="/media/${escapeHtml(s.query_image_path)}" alt="query" />` : "—"}</td>
+                  <td>${escapeHtml(s.subject_type || "any")}</td>
+                  <td>${s.n_results}</td>
+                  <td><button type="button" class="btn-secondary view-search-btn" data-id="${s.id}">View</button></td>
+                </tr>
+              `)
+              .join("")}
+          </tbody>
+        </table>
+      `;
+      container.querySelectorAll(".view-search-btn").forEach((btn) => {
+        btn.addEventListener("click", () => showSearchResults(btn.getAttribute("data-id")));
+      });
+    }
+
+    async function init() {
+      if (!caseId) {
+        window.location.href = "case_new.html";
+        return;
+      }
+      renderNav("query", caseId);
+      await requireAuth();
+
+      const [caseInfo, cams] = await Promise.all([
+        apiFetch(`/api/cases/${caseId}`),
+        apiFetch(`/api/cases/${caseId}/cameras`),
+      ]);
+      caseCameras = cams;
+      document.getElementById("caseHeader").textContent = `Case ${caseInfo.case_number} — ${caseInfo.title}`;
+
+      const camSel = document.getElementById("anchorCameraId");
+      camSel.innerHTML = cams.length
+        ? cams.map((c) => `<option value="${c.id}">#${c.label_no} ${escapeHtml(c.name)}</option>`).join("")
+        : `<option value="">No cameras registered</option>`;
+
+      document.getElementById("queryImageFile").addEventListener("change", (e) => {
+        handleImageSelected(e.target.files[0]);
+      });
+      document.getElementById("clearImageBtn").addEventListener("click", clearImage);
+
+      document.getElementById("useAnchorToggle").addEventListener("change", (e) => {
+        const box = document.getElementById("anchorBox");
+        box.style.display = e.target.checked ? "block" : "none";
+        if (e.target.checked) setTimeout(initAnchorMap, 50);
+      });
+
+      document.getElementById("anchorMode").addEventListener("change", (e) => {
+        const isCam = e.target.value === "camera";
+        document.getElementById("anchorCameraRow").style.display = isCam ? "block" : "none";
+        document.getElementById("anchorCoordsRow").style.display = isCam ? "none" : "block";
+      });
+
+      document.getElementById("searchForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("searchError");
+        const statusEl = document.getElementById("searchStatus");
+        const btn = document.getElementById("searchBtn");
+        errEl.textContent = "";
+
+        const text = document.getElementById("queryText").value.trim();
+        if (!text && !detectedImageId) {
+          errEl.textContent = "Please enter a natural language query, upload an image, or both.";
+          return;
+        }
+
+        const payload = {
+          text: text || null,
+          image_id: detectedImageId || null,
+          box_idx: selectedBoxIdx,
+          subject_type: document.getElementById("subjectType").value || null,
+        };
+
+        if (document.getElementById("useAnchorToggle").checked) {
+          const mode = document.getElementById("anchorMode").value;
+          const timeVal = document.getElementById("anchorTime").value;
+          payload.anchor_direction = document.getElementById("anchorDirection").value;
+          if (timeVal) payload.anchor_time = `${timeVal}:00+05:30`;
+          if (mode === "camera") {
+            payload.anchor_camera_id = document.getElementById("anchorCameraId").value || null;
+          } else {
+            const lat = parseFloat(document.getElementById("anchorLat").value);
+            const lon = parseFloat(document.getElementById("anchorLon").value);
+            if (!Number.isNaN(lat) && !Number.isNaN(lon)) {
+              payload.anchor_lat = lat;
+              payload.anchor_lon = lon;
+            }
+          }
+        }
+
+        btn.disabled = true;
+        statusEl.textContent = "Parsing query and searching tracklets...";
+        try {
+          const res = await apiFetch(`/api/cases/${caseId}/searches`, {
+            method: "POST",
+            body: payload,
+          });
+          statusEl.textContent = `Done (${res.n_results} results).`;
+          await Promise.all([showSearchResults(res.id), loadPastSearches()]);
+        } catch (err) {
+          errEl.textContent = err.message;
+          statusEl.textContent = "";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      await loadPastSearches();
+    }
+
+    init().catch((err) => {
+      document.getElementById("searchError").textContent = err.message;
+    });
+  </script>
+</body>
+</html>

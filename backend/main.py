@@ -17,6 +17,7 @@ import config
 import crops
 import db
 import ingest
+import queries
 import settings_svc
 
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".ts", ".m4v", ".webm"}
@@ -35,6 +36,7 @@ app.add_middleware(SessionMiddleware, secret_key=config.SESSION_SECRET)
 app.include_router(auth.router)
 app.include_router(settings_svc.router)
 app.include_router(ingest.router)
+app.include_router(queries.router)
 
 
 class CaseCreate(BaseModel):

@@ -20,6 +20,7 @@ DETECTOR_WEIGHTS = os.getenv("DETECTOR_WEIGHTS", "rtdetr-l.pt")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "0")
 VLM_MODEL = os.getenv("VLM_MODEL", "qwen2.5vl:3b")
+LLM_MODEL = os.getenv("LLM_MODEL", "").strip() or VLM_MODEL
 
 EMBED_MODEL = os.getenv("EMBED_MODEL", "ViT-B-32")
 EMBED_PRETRAINED = os.getenv("EMBED_PRETRAINED", "openai")

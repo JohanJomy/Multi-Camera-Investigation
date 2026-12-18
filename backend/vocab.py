@@ -49,6 +49,9 @@ PERSON_ENUMS: dict[str, list[str]] = {
     "activity": ["walking", "standing", "running", "sitting", "riding", "unknown"],
     "hair": ["short", "long", "bald", "covered", "unknown"],
     "facial_hair": ["none", "beard", "moustache", "stubble", "unknown"],
+    "mask": ["yes", "no", "unknown"],
+    "specs": ["yes", "no", "unknown"],
+    "phone": ["yes", "no", "unknown"],
 }
 
 SOFT_BIOMETRIC_ENUMS: dict[str, list[str]] = {
@@ -128,6 +131,8 @@ def validate_vlm_output(
             enums.update(SOFT_BIOMETRIC_ENUMS)
         for key, allowed in enums.items():
             val = raw.get(key, "unknown")
+            if isinstance(val, bool) and "yes" in allowed and "no" in allowed:
+                val = "yes" if val else "no"
             cleaned[key] = val if isinstance(val, str) and val in allowed else "unknown"
 
         acc_raw = raw.get("accessories", [])
